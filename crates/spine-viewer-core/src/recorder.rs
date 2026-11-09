@@ -310,7 +310,8 @@ impl Recorder {
         height: u32,
         rgba_pixels: &[u8],
     ) -> Result<(), String> {
-        let file_name = format!("{}_{}.png", anim_name, frame_idx);
+        let safe_name = Self::sanitize(anim_name);
+        let file_name = format!("{}_{}.png", safe_name, frame_idx);
         let file_path = dir.join(file_name);
 
         image::save_buffer(
