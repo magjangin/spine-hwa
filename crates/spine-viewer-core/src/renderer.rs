@@ -360,16 +360,20 @@ void main() {
 
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
 
-        // OpenGL reads from bottom-to-top, so flip vertically for PNG saving
+        // OpenGL reads from bottom-to-top, so flip vertically in-place for PNG saving
         let row_bytes = (w * 4) as usize;
-        let mut flipped = vec![0u8; raw_pixels.len()];
-        for y in 0..h as usize {
-            let src_row = (h as usize - 1 - y) * row_bytes;
-            let dst_row = y * row_bytes;
-            flipped[dst_row..dst_row + row_bytes].copy_from_slice(&raw_pixels[src_row..src_row + row_bytes]);
+        let total_h = h as usize;
+        let half_h = total_h / 2;
+        let mut temp_row = vec![0u8; row_bytes];
+        for y in 0..half_h {
+            let top_offset = y * row_bytes;
+            let bottom_offset = (total_h - 1 - y) * row_bytes;
+            temp_row.copy_from_slice(&raw_pixels[top_offset..top_offset + row_bytes]);
+            raw_pixels.copy_within(bottom_offset..bottom_offset + row_bytes, top_offset);
+            raw_pixels[bottom_offset..bottom_offset + row_bytes].copy_from_slice(&temp_row);
         }
 
-        flipped
+        raw_pixels
     }
 
     pub unsafe fn clear_textures(&mut self, gl: &glow::Context) {

@@ -88,18 +88,35 @@ pub fn render_sheet(
     let fps = opts.fps.clamp(1.0, 60.0);
     let duration = sk.get_duration().max(0.001);
     let count = ((duration * fps).ceil() as u32).max(1);
-    let frame = |i: u32| render_pose(gl, renderer, sk, i as f32 / fps, opts.pma);
+
+    // 프레임 버퍼 총량이 256MB 이하인 경우 1패스에서 렌더한 결과를 캐시하여 2패스 중복 렌더링을 완전히 제거 (속도 2배 향상)
+    const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+    let single_frame_bytes = fbo_w as u64 * fbo_h as u64 * 4;
+    let total_cache_bytes = single_frame_bytes.saturating_mul(count as u64);
+    let can_cache = total_cache_bytes <= MAX_CACHE_BYTES;
+
+    let mut cached_frames: Vec<Vec<u8>> = if can_cache {
+        Vec::with_capacity(count as usize)
+    } else {
+        Vec::new()
+    };
+
+    let render_frame = |i: u32| render_pose(gl, renderer, sk, i as f32 / fps, opts.pma);
 
     // 1패스: 전 프레임의 실제 내용 합집합 영역을 구해 셀 크기로 쓴다 (최대 바운드보다 훨씬 작을 수 있음).
     let rect = if opts.crop {
         let mut union: Option<(u32, u32, u32, u32)> = None;
         for i in 0..count {
-            if let Some(info) = Recorder::analyze_content(fbo_w, fbo_h, &frame(i), opts.trim_shadow) {
+            let px = render_frame(i);
+            if let Some(info) = Recorder::analyze_content(fbo_w, fbo_h, &px, opts.trim_shadow) {
                 let b = info.rect;
                 union = Some(match union {
                     None => b,
                     Some(u) => (u.0.min(b.0), u.1.min(b.1), u.2.max(b.2), u.3.max(b.3)),
                 });
+            }
+            if can_cache {
+                cached_frames.push(px);
             }
         }
         union.ok_or("애니메이션 전 구간에 보이는 픽셀이 없습니다.")?
@@ -123,7 +140,15 @@ pub fn render_sheet(
 
     // 2패스: 각 프레임을 합집합 영역으로 잘라(필요하면 축소해) 시트에 배치
     for i in 0..count {
-        let cropped = Recorder::crop_rect(fbo_w, &frame(i), rect);
+        let temp_px;
+        let px_data = if can_cache && (i as usize) < cached_frames.len() {
+            &cached_frames[i as usize]
+        } else {
+            temp_px = render_frame(i);
+            &temp_px
+        };
+
+        let cropped = Recorder::crop_rect(fbo_w, px_data, rect);
         if cell_w == src_w && cell_h == src_h {
             sheet.blit(i, &cropped);
         } else {

@@ -114,16 +114,16 @@ powershell -ExecutionPolicy Bypass -File .\dist.ps1
 .\bin\sv-cli.exe info path\to\character.skel
 
 # 특정 애니메이션의 특정 시간(초) 포즈 렌더링
-.\bin\sv-cli.exe frame path\to\character.skel -a idle -t 0.5 -o output.png
+.\bin\sv-cli.exe frame path\to\character.skel -a idle -t 0.5 --out output.png
 
 # 가장 면적이 큰 프레임을 자동 감지하여 0.5배율로 렌더링 (그림자 자동 제거)
-.\bin\sv-cli.exe frame path\to\character.skel -a attack -t largest --scale 0.5 -o output.png
+.\bin\sv-cli.exe frame path\to\character.skel -a attack -t largest --scale 0.5 --out output.png
 
 # 폴더 내 모든 스켈레톤 일괄 렌더링 (모든 스킨 포함)
-.\bin\sv-cli.exe frame path\to\monsters_dir --skin all --scale 0.5 -o rendered_frames
+.\bin\sv-cli.exe frame path\to\monsters_dir --skin all --scale 0.5 --out rendered_frames
 
 # 스프라이트 시트 생성 (30 FPS)
-.\bin\sv-cli.exe sheet path\to\character.skel -a run --fps 30 -o run_sheet.png
+.\bin\sv-cli.exe sheet path\to\character.skel -a run --fps 30 --out run_sheet.png
 ```
 
 ### 3. Claude Code / AI MCP 연동
