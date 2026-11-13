@@ -25,7 +25,7 @@ pub struct SpineDrawBatch {
 pub struct SpineRenderData {
     pub vertices: *const SpineVertex,
     pub vertex_count: u32,
-    pub indices: *const u16,
+    pub indices: *const u32,
     pub index_count: u32,
     pub batches: *const SpineDrawBatch,
     pub batch_count: u32,

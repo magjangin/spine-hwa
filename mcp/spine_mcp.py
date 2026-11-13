@@ -2,9 +2,11 @@
 """Spine 3.8.99 뷰어(sv-cli.exe)를 AI가 호출하는 MCP 서버 (stdio, 표준 라이브러리만 사용).
 
 도구:
-  spine_info          스켈레톤의 아틀라스 짝/스킨/애니메이션(길이) 조회
-  spine_render_frame  지정한 시점의 통짜 PNG 추출 (폴더를 주면 일괄)
-  spine_render_sheet  애니메이션 전 구간 스프라이트 시트 PNG + json 추출
+  spine_info           스켈레톤의 아틀라스 짝/스킨/애니메이션(길이) 조회
+  spine_render_frame   지정한 시점의 통짜 PNG 추출 (폴더를 주면 일괄)
+  spine_render_sheet   애니메이션 전 구간 스프라이트 시트 PNG + json 추출
+  spine_contact_sheet  애니메이션×시점 후보 프레임 컨택트 시트 (Pillow 필요)
+  spine_render_recipe  레시피(스켈레톤별 애니메이션/시점)대로 일괄 렌더
 
 실행 파일 위치: 환경변수 SV_CLI, 없으면 <이 파일>/../bin/sv-cli.exe
 """
@@ -162,9 +164,11 @@ TOOLS = [
 ]
 
 
+CLI_COMMANDS = {"spine_info": "info", "spine_render_frame": "frame", "spine_render_sheet": "sheet"}
+
+
 def build_args(name, a):
-    cmd = {"spine_info": "info", "spine_render_frame": "frame", "spine_render_sheet": "sheet"}[name]
-    args = [cmd, a["path"]]
+    args = [CLI_COMMANDS[name], a["path"]]
 
     def opt(flag, key, conv=str):
         if a.get(key) is not None:
@@ -396,18 +400,12 @@ def call_tool(name, a):
         return tool_contact_sheet(a)
     if name == "spine_render_recipe":
         return tool_render_recipe(a)
+    if name not in CLI_COMMANDS:
+        raise RuntimeError("알 수 없는 도구: %s" % name)
     result = run_cli(build_args(name, a))
     content = [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=1)}]
     if name == "spine_render_frame" and a.get("preview", True) and result.get("ok"):
-        sent = 0
-        for r in result.get("results", []):
-            if sent >= MAX_PREVIEW_IMAGES:
-                break
-            p = r.get("output")
-            if p and os.path.isfile(p) and os.path.getsize(p) <= MAX_PREVIEW_BYTES:
-                with open(p, "rb") as f:
-                    content.append({"type": "image", "data": base64.b64encode(f.read()).decode("ascii"), "mimeType": "image/png"})
-                sent += 1
+        attach_images(content, [r.get("output") for r in result.get("results", [])])
     return {"content": content, "isError": not result.get("ok", False)}
 
 

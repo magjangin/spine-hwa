@@ -30,7 +30,7 @@
 - **애니메이션 제어**: 재생/일시정지, 처음으로, 1프레임 정밀 이동(-1 / +1 프레임), 타임라인 슬라이더, 속도 조절(1.0x / 0.5x), 반복 재생(Loop).
 - **편의 기능**: 스켈레톤 외곽 테두리(Border) 토글, 스킨/애니메이션 콤보박스, 줌/이동, 캔버스 중앙 정렬.
 - **투명 배경 스냅샷**: 현재 타임라인의 포즈를 알파 투명 PNG 1장으로 즉시 저장 (내용물에 맞춘 자동 크롭 지원).
-- **고속 PNG 시퀀스 녹화**: FBO 픽셀 고속 읽기(`glReadPixels`) 기반 실시간 PNG 시퀀스 추출.
+- **고속 PNG 시퀀스 녹화**: FBO 픽셀 읽기(`glReadPixels`) + 백그라운드 다중 스레드 PNG 압축으로 UI를 멈추지 않고 시퀀스를 추출합니다 (PMA 알파 복원 포함, 해상도 배율 지원).
 - **원클릭 스프라이트 시트(애니메이션 시트) 생성**:
   - 전 프레임 알파 영역의 합집합을 2패스로 계산하여 흔들림 없이 딱 맞는 셀 크기로 격자 PNG 시트(`<name>_sheet.png`)를 렌더링합니다.
   - 프레임 크기, 오프셋, 스케일, 행/열 정보가 담긴 `.json` 메타데이터를 함께 출력합니다.
@@ -40,6 +40,7 @@
 - Spine Pro 에디터가 없어도 폴더 내 수백 개의 스켈레톤 파일을 콘솔 명령 한 줄로 자동 일괄 렌더링합니다.
 - **스마트 아틀라스 짝맞춤 (Heuristic Atlas Matching)**: 스켈레톤 내부 리전명과 동일 폴더 내 아틀라스의 텍스처 리전명을 교차 분석하여 가장 적합한 `.atlas`를 자동으로 찾아 연결합니다.
 - 프로세스 격리 실행 구조로 불량 데이터가 있어도 전체 배치가 중단되지 않고 건너뜁니다.
+- 폴더 입력은 자식 프로세스를 병렬(`--jobs N`, 기본 CPU 수·최대 4)로 돌려 결과를 입력 순서대로 합칩니다 (뮤즈대쉬 장면 하나 52장 기준 약 25초 → 7초).
 
 ### 4. AI 에이전트 연동용 MCP 서버 내장
 - Anthropic Claude Code 및 Antigravity 등 차세대 코딩 어시스턴트와 연결 가능한 MCP 도구 제공 (`mcp/spine_mcp.py`):
@@ -59,10 +60,10 @@ spine-hwa/
 │   ├── SpineViewer.exe        # GUI 스파인 뷰어 (단독 실행)
 │   ├── sv-3.8.exe             # GUI 스파인 뷰어 (콘솔/배포 호환)
 │   └── sv-cli.exe             # 헤드리스 배치 렌더러 CLI
-├── c_src/                     # Spine 공식 3.8.99 C++ 런타임 및 C ABI 브리지
-│   ├── spine/                 # 공식 런타임 헤더
+├── c_src/                     # C ABI 브리지 (Spine 3.8 C++ 런타임 ↔ Rust)
 │   ├── spine_bridge.h
 │   └── spine_bridge.cpp
+├── vendor/spine-runtimes/3.8/ # Spine 공식 3.8.99 C++ 런타임 (include/, src/)
 ├── crates/
 │   ├── spine-sys-38/          # Spine C++ 런타임 컴파일 (cc-rs) 및 Rust FFI 바인딩
 │   ├── spine-viewer-core/     # 렌더러(glow), GUI(eframe), 레코더, 헤드리스 렌더 엔진
@@ -114,16 +115,19 @@ powershell -ExecutionPolicy Bypass -File .\dist.ps1
 .\bin\sv-cli.exe info path\to\character.skel
 
 # 특정 애니메이션의 특정 시간(초) 포즈 렌더링
-.\bin\sv-cli.exe frame path\to\character.skel -a idle -t 0.5 --out output.png
+.\bin\sv-cli.exe frame path\to\character.skel --animation idle --time 0.5 --out output.png
 
 # 가장 면적이 큰 프레임을 자동 감지하여 0.5배율로 렌더링 (그림자 자동 제거)
-.\bin\sv-cli.exe frame path\to\character.skel -a attack -t largest --scale 0.5 --out output.png
+.\bin\sv-cli.exe frame path\to\character.skel --animation attack --time largest --scale 0.5 --out output.png
 
-# 폴더 내 모든 스켈레톤 일괄 렌더링 (모든 스킨 포함)
-.\bin\sv-cli.exe frame path\to\monsters_dir --skin all --scale 0.5 --out rendered_frames
+# 폴더 내 모든 스켈레톤 일괄 렌더링 (모든 스킨 포함, 4개씩 병렬)
+.\bin\sv-cli.exe frame path\to\monsters_dir --skin all --scale 0.5 --out rendered_frames --jobs 4
 
-# 스프라이트 시트 생성 (30 FPS)
-.\bin\sv-cli.exe sheet path\to\character.skel -a run --fps 30 --out run_sheet.png
+# 애니메이션별 후보 프레임 5개씩 추출 (시점 고르기용)
+.\bin\sv-cli.exe frames path\to\character.skel --samples 5 --scale 0.5 --out candidates
+
+# 스프라이트 시트 생성 (30 FPS, 출력은 폴더)
+.\bin\sv-cli.exe sheet path\to\character.skel --animation run --fps 30 --out sheets
 ```
 
 ### 3. Claude Code / AI MCP 연동

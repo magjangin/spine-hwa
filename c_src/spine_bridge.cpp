@@ -18,38 +18,44 @@ using namespace spine;
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
 
-static FILE* utf8_fopen(const char* utf8_path, const wchar_t* mode) {
+// UTF-8 경로를 바이너리 읽기 모드로 연다 (Windows는 _wfopen으로 한글 경로 지원).
+static FILE* open_utf8_rb(const char* utf8_path) {
     if (!utf8_path) return nullptr;
+#ifdef _WIN32
     int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, nullptr, 0);
     if (wlen <= 0) return fopen(utf8_path, "rb");
     std::vector<wchar_t> wpath(wlen);
     MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, wpath.data(), wlen);
-    return _wfopen(wpath.data(), mode);
-}
+    return _wfopen(wpath.data(), L"rb");
 #else
-static FILE* utf8_fopen(const char* utf8_path, const char* mode) {
-    return fopen(utf8_path, mode);
-}
+    return fopen(utf8_path, "rb");
 #endif
+}
+
+static void set_error(char* buf, int len, const char* msg) {
+    if (buf && len > 0) snprintf(buf, (size_t)len, "%s", msg);
+}
 
 // Spine 3.8 UTF-8 파일 지원 확장
 class Utf8SpineExtension : public DefaultSpineExtension {
 public:
     virtual char* _readFile(const String& path, int* length) override {
-#ifdef _WIN32
-        FILE* file = utf8_fopen(path.buffer(), L"rb");
-#else
-        FILE* file = fopen(path.buffer(), "rb");
-#endif
+        *length = 0;
+        FILE* file = open_utf8_rb(path.buffer());
         if (!file) return nullptr;
         fseek(file, 0, SEEK_END);
-        *length = (int)ftell(file);
+        long size = ftell(file);
         fseek(file, 0, SEEK_SET);
-
-        char* data = SpineExtension::alloc<char>(*length, __FILE__, __LINE__);
-        fread(data, 1, *length, file);
+        if (size <= 0) {
+            fclose(file);
+            return nullptr;
+        }
+        char* data = SpineExtension::alloc<char>((size_t)size, __FILE__, __LINE__);
+        size_t read = fread(data, 1, (size_t)size, file);
         fclose(file);
+        *length = (int)read;
         return data;
     }
 };
@@ -87,7 +93,7 @@ struct SpineInstance {
     AnimationState* animState = nullptr;
 
     std::vector<SpineVertex> vertices;
-    std::vector<uint16_t> indices;
+    std::vector<uint32_t> indices; // 65535 정점 초과 메시도 안전하도록 32비트
     std::vector<SpineDrawBatch> batches;
     SpineRenderData renderData{};
 
@@ -107,7 +113,7 @@ extern "C" {
 
 SpineHandle spine_create(const char* atlas_path, const char* data_path, bool is_json, char* error_buf, int error_buf_len) {
     if (!atlas_path || !data_path) {
-        if (error_buf && error_buf_len > 0) snprintf(error_buf, error_buf_len, "경로가 지정되지 않았습니다.");
+        set_error(error_buf, error_buf_len, "경로가 지정되지 않았습니다.");
         return nullptr;
     }
 
@@ -117,20 +123,21 @@ SpineHandle spine_create(const char* atlas_path, const char* data_path, bool is_
     try {
         inst->atlas = new Atlas(String(atlas_path), &inst->textureLoader);
     } catch (...) {
-        if (error_buf && error_buf_len > 0) snprintf(error_buf, error_buf_len, "아틀라스 파일 로드 실패");
+        set_error(error_buf, error_buf_len, "아틀라스 파일 로드 실패");
         delete inst;
         return nullptr;
     }
 
-    if (!inst->atlas) {
-        if (error_buf && error_buf_len > 0) snprintf(error_buf, error_buf_len, "아틀라스 파일이 유효하지 않습니다.");
+    // 파일을 못 읽으면 Atlas 생성자는 예외 없이 페이지 0개로 끝나므로 여기서 걸러낸다.
+    if (!inst->atlas || inst->atlas->getPages().size() == 0) {
+        set_error(error_buf, error_buf_len, "아틀라스 파일이 비어 있거나 읽을 수 없습니다.");
         delete inst;
         return nullptr;
     }
 
     // Spine 3.8.99 전용 버전 사전 검증
     {
-        FILE* f = utf8_fopen(data_path, L"rb");
+        FILE* f = open_utf8_rb(data_path);
         if (f) {
             char header[512] = {0};
             size_t n = fread(header, 1, sizeof(header) - 1, f);
@@ -163,7 +170,7 @@ SpineHandle spine_create(const char* atlas_path, const char* data_path, bool is_
 
             if (found && strncmp(ver, "3.8", 3) != 0) {
                 if (error_buf && error_buf_len > 0) {
-                    snprintf(error_buf, error_buf_len, "스켈레톤 버전(%s)이 3.8.99 런타임과 일치하지 않습니다.", ver);
+                    snprintf(error_buf, (size_t)error_buf_len, "스켈레톤 버전(%s)이 3.8.99 런타임과 일치하지 않습니다.", ver);
                 }
                 delete inst;
                 return nullptr;
@@ -177,7 +184,7 @@ SpineHandle spine_create(const char* atlas_path, const char* data_path, bool is_
             SkeletonJson json(&loader);
             inst->skeletonData = json.readSkeletonDataFile(String(data_path));
             if (!inst->skeletonData) {
-                if (error_buf && error_buf_len > 0) snprintf(error_buf, error_buf_len, "%s", json.getError().buffer());
+                set_error(error_buf, error_buf_len, json.getError().buffer());
                 delete inst;
                 return nullptr;
             }
@@ -185,19 +192,19 @@ SpineHandle spine_create(const char* atlas_path, const char* data_path, bool is_
             SkeletonBinary binary(&loader);
             inst->skeletonData = binary.readSkeletonDataFile(String(data_path));
             if (!inst->skeletonData) {
-                if (error_buf && error_buf_len > 0) snprintf(error_buf, error_buf_len, "%s", binary.getError().buffer());
+                set_error(error_buf, error_buf_len, binary.getError().buffer());
                 delete inst;
                 return nullptr;
             }
         }
     } catch (...) {
-        if (error_buf && error_buf_len > 0) snprintf(error_buf, error_buf_len, "스켈레톤 데이터 파싱 오류");
+        set_error(error_buf, error_buf_len, "스켈레톤 데이터 파싱 오류");
         delete inst;
         return nullptr;
     }
 
     if (inst->skeletonData->getAnimations().size() == 0) {
-        if (error_buf && error_buf_len > 0) snprintf(error_buf, error_buf_len, "스켈레톤에 애니메이션이 없습니다.");
+        set_error(error_buf, error_buf_len, "스켈레톤에 애니메이션이 없습니다.");
         delete inst;
         return nullptr;
     }
@@ -563,7 +570,7 @@ const SpineRenderData* spine_generate_mesh(SpineHandle handle, bool pma) {
                 inst->vertices.push_back({clippedVerts[p * 2], clippedVerts[p * 2 + 1], clippedUVs[p * 2], clippedUVs[p * 2 + 1], finalColor});
             }
             for (size_t t = 0; t < clippedTrisCount; ++t) {
-                inst->indices.push_back((uint16_t)(baseVertex + clippedTris[t]));
+                inst->indices.push_back(baseVertex + clippedTris[t]);
             }
         } else {
             uint32_t baseVertex = (uint32_t)inst->vertices.size();
@@ -572,7 +579,7 @@ const SpineRenderData* spine_generate_mesh(SpineHandle handle, bool pma) {
                 inst->vertices.push_back({worldVertices[p * 2], worldVertices[p * 2 + 1], uvs[p * 2], uvs[p * 2 + 1], finalColor});
             }
             for (size_t t = 0; t < trianglesCount; ++t) {
-                inst->indices.push_back((uint16_t)(baseVertex + triangles[t]));
+                inst->indices.push_back(baseVertex + triangles[t]);
             }
         }
 

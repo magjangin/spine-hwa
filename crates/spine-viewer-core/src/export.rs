@@ -6,22 +6,22 @@ use crate::recorder::{Recorder, SheetBuilder};
 use crate::renderer::GlRenderer;
 use crate::spine_wrapper::SpineSkeleton;
 
-/// 스켈레톤을 `time` 시점 포즈로 FBO에 그리고 RGBA(위가 첫 행) 픽셀을 읽는다.
-pub fn render_pose(
-    gl: &glow::Context,
-    renderer: &GlRenderer,
-    sk: &SpineSkeleton,
-    time: f32,
-    pma: bool,
-) -> Vec<u8> {
+/// 스켈레톤을 `time` 시점 포즈로 FBO에 그리고 RGBA(위가 첫 행) 픽셀을 그대로 읽는다.
+/// PMA면 색이 알파로 미리 곱해진 상태다. 알파만 보는 분석(크롭/면적)에는 이것으로 충분하다.
+pub fn render_pose_raw(gl: &glow::Context, renderer: &GlRenderer, sk: &SpineSkeleton, time: f32, pma: bool) -> Vec<u8> {
     sk.set_time(time);
     sk.update(0.0);
     let mesh = sk.generate_mesh(pma);
-    let mut pixels = unsafe {
-        renderer.render_to_fbo(gl, mesh.vertices, mesh.indices, mesh.batches, pma);
+    unsafe {
+        renderer.render_mesh(gl, &mesh, pma);
         renderer.read_fbo_pixels(gl)
-    };
-    // PMA로 그린 FBO는 알파가 미리 곱해져 있으므로 저장용(straight alpha)으로 되돌린다.
+    }
+}
+
+/// `render_pose_raw` + 저장용 알파 복원. PMA로 그린 FBO는 알파가 미리 곱해져 있으므로
+/// PNG(straight alpha)로 쓰기 전에 되돌린다.
+pub fn render_pose(gl: &glow::Context, renderer: &GlRenderer, sk: &SpineSkeleton, time: f32, pma: bool) -> Vec<u8> {
+    let mut pixels = render_pose_raw(gl, renderer, sk, time, pma);
     if pma {
         Recorder::unpremultiply(&mut pixels);
     }
@@ -89,17 +89,10 @@ pub fn render_sheet(
     let duration = sk.get_duration().max(0.001);
     let count = ((duration * fps).ceil() as u32).max(1);
 
-    // 프레임 버퍼 총량이 256MB 이하인 경우 1패스에서 렌더한 결과를 캐시하여 2패스 중복 렌더링을 완전히 제거 (속도 2배 향상)
+    // 1패스에서 렌더한 프레임을 (총 256MB 이하면) 그대로 보관해 2패스의 같은 프레임 재렌더를 없앤다.
     const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
-    let single_frame_bytes = fbo_w as u64 * fbo_h as u64 * 4;
-    let total_cache_bytes = single_frame_bytes.saturating_mul(count as u64);
-    let can_cache = total_cache_bytes <= MAX_CACHE_BYTES;
-
-    let mut cached_frames: Vec<Vec<u8>> = if can_cache {
-        Vec::with_capacity(count as usize)
-    } else {
-        Vec::new()
-    };
+    let can_cache = opts.crop && (fbo_w as u64 * fbo_h as u64 * 4).saturating_mul(count as u64) <= MAX_CACHE_BYTES;
+    let mut cached_frames: Vec<Vec<u8>> = Vec::with_capacity(if can_cache { count as usize } else { 0 });
 
     let render_frame = |i: u32| render_pose(gl, renderer, sk, i as f32 / fps, opts.pma);
 
@@ -126,7 +119,7 @@ pub fn render_sheet(
     let (src_w, src_h) = (rect.2 - rect.0 + 1, rect.3 - rect.1 + 1);
 
     let cols = opts.cols.clamp(1, count);
-    let rows = (count + cols - 1) / cols;
+    let rows = count.div_ceil(cols);
 
     // 사용자 배율, 그리고 한계(한 변/총 픽셀)를 넘으면 자동으로 더 줄인다.
     let full_w = (src_w * cols) as f32;
@@ -138,17 +131,16 @@ pub fn render_sheet(
     let cell_h = ((src_h as f32 * scale).round() as u32).max(1);
     let mut sheet = SheetBuilder::new(cell_w, cell_h, cols, rows)?;
 
-    // 2패스: 각 프레임을 합집합 영역으로 잘라(필요하면 축소해) 시트에 배치
+    // 2패스: 각 프레임을 합집합 영역으로 잘라(필요하면 축소해) 시트에 배치.
+    // 캐시는 앞에서부터 꺼내 쓰며 바로 해제한다 (최대 메모리 = 캐시 + 시트 1장).
+    let mut cached = cached_frames.into_iter();
     for i in 0..count {
-        let temp_px;
-        let px_data = if can_cache && (i as usize) < cached_frames.len() {
-            &cached_frames[i as usize]
-        } else {
-            temp_px = render_frame(i);
-            &temp_px
+        let px = match cached.next() {
+            Some(px) => px,
+            None => render_frame(i),
         };
-
-        let cropped = Recorder::crop_rect(fbo_w, px_data, rect);
+        let cropped = Recorder::crop_rect(fbo_w, &px, rect);
+        drop(px);
         if cell_w == src_w && cell_h == src_h {
             sheet.blit(i, &cropped);
         } else {

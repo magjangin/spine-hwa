@@ -1,6 +1,8 @@
 use egui::{Ui, Slider, DragValue, ProgressBar, Button, ComboBox, ScrollArea};
 use crate::state::AppState;
 
+/// 사이드바에서 이번 프레임에 일어난 조작. 앱이 프레임마다 한 번 반영한다.
+#[derive(Default)]
 pub struct UiAction {
     pub animation_changed: Option<String>,
     pub skin_changed: Option<String>,
@@ -11,22 +13,6 @@ pub struct UiAction {
     pub reset_view: bool,
     pub save_frame: bool,
     pub save_sheet: bool,
-}
-
-impl Default for UiAction {
-    fn default() -> Self {
-        Self {
-            animation_changed: None,
-            skin_changed: None,
-            start_recording: false,
-            stop_recording: false,
-            time_changed: None,
-            open_requested: false,
-            reset_view: false,
-            save_frame: false,
-            save_sheet: false,
-        }
-    }
 }
 
 pub fn render_sidebar_ui(ui: &mut Ui, state: &mut AppState, duration: f32) -> UiAction {
@@ -84,7 +70,6 @@ pub fn render_sidebar_ui(ui: &mut Ui, state: &mut AppState, duration: f32) -> Ui
 
             // 시간 슬라이더
             let max_dur = duration.max(0.001);
-            let prev_time = state.time;
             ui.horizontal(|ui| {
                 let slider_resp = ui.add(
                     Slider::new(&mut state.time, 0.0..=max_dur)
@@ -92,7 +77,7 @@ pub fn render_sidebar_ui(ui: &mut Ui, state: &mut AppState, duration: f32) -> Ui
                         .clamping(egui::SliderClamping::Always)
                         .max_decimals(2),
                 );
-                if slider_resp.changed() || state.time != prev_time {
+                if slider_resp.changed() {
                     action.time_changed = Some(state.time);
                 }
             });
@@ -132,10 +117,8 @@ pub fn render_sidebar_ui(ui: &mut Ui, state: &mut AppState, duration: f32) -> Ui
                 .show_ui(ui, |ui| {
                     for anim in &state.animations {
                         let is_selected = state.current_animation == *anim;
-                        if ui.selectable_value(&mut state.current_animation, anim.clone(), anim).clicked() {
-                            if !is_selected {
-                                action.animation_changed = Some(anim.clone());
-                            }
+                        if ui.selectable_value(&mut state.current_animation, anim.clone(), anim).clicked() && !is_selected {
+                            action.animation_changed = Some(anim.clone());
                         }
                     }
                 });
@@ -149,10 +132,8 @@ pub fn render_sidebar_ui(ui: &mut Ui, state: &mut AppState, duration: f32) -> Ui
                 .show_ui(ui, |ui| {
                     for skin in &state.skins {
                         let is_selected = state.current_skin == *skin;
-                        if ui.selectable_value(&mut state.current_skin, skin.clone(), skin).clicked() {
-                            if !is_selected {
-                                action.skin_changed = Some(skin.clone());
-                            }
+                        if ui.selectable_value(&mut state.current_skin, skin.clone(), skin).clicked() && !is_selected {
+                            action.skin_changed = Some(skin.clone());
                         }
                     }
                 });
@@ -186,7 +167,7 @@ pub fn render_sidebar_ui(ui: &mut Ui, state: &mut AppState, duration: f32) -> Ui
                 ui.add(
                     DragValue::new(&mut state.zoom)
                         .speed(0.05)
-                        .range(0.0..=3.0)
+                        .range(0.05..=3.0)
                         .max_decimals(2),
                 );
                 if ui.button("100%").clicked() {
@@ -231,7 +212,7 @@ pub fn render_sidebar_ui(ui: &mut Ui, state: &mut AppState, duration: f32) -> Ui
                 ui.label("(한계 초과 시 자동 축소)");
             });
             ui.checkbox(&mut state.sheet_crop, "셀을 내용에 맞춰 줄이기 (전 프레임 합집합)");
-            ui.checkbox(&mut state.sheet_json,"메타데이터(.json) 함께 저장");
+            ui.checkbox(&mut state.sheet_json, "메타데이터(.json) 함께 저장");
             let sheet_btn = Button::new("시트 PNG로 저장")
                 .min_size(egui::vec2(ui.available_width(), 30.0));
             if ui.add(sheet_btn).clicked() {

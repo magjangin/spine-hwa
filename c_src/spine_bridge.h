@@ -26,7 +26,7 @@ typedef struct {
 typedef struct {
     const SpineVertex* vertices;
     uint32_t vertex_count;
-    const uint16_t* indices;
+    const uint32_t* indices; // 32비트 인덱스 (GL_UNSIGNED_INT)
     uint32_t index_count;
     const SpineDrawBatch* batches;
     uint32_t batch_count;

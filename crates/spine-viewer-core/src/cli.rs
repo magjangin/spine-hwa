@@ -43,17 +43,16 @@ pub fn resolve_paths(paths: &[PathBuf]) -> Result<CliArgs, String> {
             let is_json = ext_of(&data_path) == "json";
             Ok(CliArgs { atlas_path, data_path, is_json })
         }
-        (None, Some(_)) => Err("Atlas file not found. Select the .atlas file together with the .skel/.json file.".to_string()),
-        (Some(_), None) => Err("Skeleton data not found. Select the .skel/.json file together with the .atlas file.".to_string()),
-        (None, None) => Err("Select a .skel/.json file and its .atlas file.".to_string()),
+        (None, Some(_)) => Err("아틀라스(.atlas) 파일을 찾지 못했습니다. .skel/.json 과 함께 .atlas 를 선택하세요.".to_string()),
+        (Some(_), None) => Err("스켈레톤 데이터(.skel/.json)를 찾지 못했습니다. .atlas 와 함께 .skel/.json 을 선택하세요.".to_string()),
+        (None, None) => Err(".skel/.json 파일과 짝 .atlas 파일을 선택하세요.".to_string()),
     }
 }
 
 impl CliArgs {
     /// 인자가 없으면 `Ok(None)` (빈 창으로 시작해 앱 안에서 파일을 연다).
-    pub fn parse() -> Result<Option<Self>, String> {
-        let args: Vec<String> = std::env::args().collect();
-        let bin_name = args.first().cloned().unwrap_or_else(|| "sv-X.X.exe".to_string());
+    pub fn parse(args: &[String]) -> Result<Option<Self>, String> {
+        let bin_name = args.first().map(String::as_str).unwrap_or("sv-3.8.exe");
 
         if args.len() == 1 {
             return Ok(None);
@@ -82,7 +81,7 @@ impl CliArgs {
                     is_json: true,
                 }));
             } else {
-                return Err(format!("Usage: {} [<atlas-path> [--json|-j] <skel-path>]", bin_name));
+                return Err(format!("사용법: {} [<atlas 경로> [--json|-j] <skel 경로>]", bin_name));
             }
         }
 
