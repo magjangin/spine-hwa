@@ -1765,6 +1765,7 @@ dependencies = [
  "rfd",
  "serde_json",
  "spine-sys-38",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

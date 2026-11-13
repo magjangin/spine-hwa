@@ -11,17 +11,22 @@
 //!                 [--scale 1.0] [--no-sheet-crop] [--keep-shadow] [--no-json] [--no-pma] [--atlas <파일>]
 //!   공통: [--jobs N]  폴더 입력일 때 동시에 돌릴 자식 프로세스 수 (기본: CPU 수, 최대 4)
 //!
-//! 폴더를 주면 하위 .skel/.json 을 전부 처리한다. 이때 스켈레톤마다 자기 자신을 자식 프로세스로 다시 실행해서
-//! 처리한다 (Spine 런타임의 어서션/크래시가 나도 해당 파일만 `skipped` 로 기록하고 나머지는 계속 진행).
-//! 자식 프로세스는 `--jobs` 개까지 동시에 돌리고, 결과는 입력 순서대로 합친다.
+//! 폴더를 주면 하위 .skel/.json 을 전부 처리한다. 이때 입력을 `--jobs` 개 자식 프로세스(자기 자신, `--batch`)에
+//! 나눠 맡긴다. 자식은 GL 컨텍스트를 한 번만 만들고 맡은 입력을 차례로 처리하며 입력마다 한 줄씩 결과를 낸다.
+//! Spine 런타임의 어서션/크래시로 자식이 죽으면 그 입력만 `skipped` 로 기록하고 나머지는 새 자식으로 이어서 처리한다.
+//! 결과는 입력 순서대로 합친다. GL은 화면에 창을 띄우지 않는 오프스크린 컨텍스트를 쓴다 (`offscreen_gl`).
 
 use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+#[cfg(not(windows))]
+use std::sync::Arc;
 
-use eframe::{egui, glow};
+use eframe::glow;
+#[cfg(not(windows))]
+use eframe::egui;
 use serde_json::{json, Value};
 
 use crate::export::{render_pose, render_pose_raw, render_sheet, SheetOptions};
@@ -29,7 +34,7 @@ use crate::recorder::Recorder;
 use crate::renderer::GlRenderer;
 use crate::spine_wrapper::SpineSkeleton;
 
-const BOOL_FLAGS: &[&str] = &["no-crop", "no-pma", "no-sheet-crop", "no-json", "keep-shadow"];
+const BOOL_FLAGS: &[&str] = &["no-crop", "no-pma", "no-sheet-crop", "no-json", "keep-shadow", "batch"];
 /// 자식 프로세스에 넘기지 않는 (감독 프로세스 전용) 옵션.
 const SUPERVISOR_FLAGS: &[&str] = &["root", "jobs"];
 
@@ -319,6 +324,7 @@ fn cut_frame(fw: u32, fh: u32, px: Vec<u8>, crop: bool, trim: bool, scale: f32) 
     Ok(Some(Cut { w, h, buf, trimmed }))
 }
 
+#[derive(Clone)]
 struct Common {
     inputs: Vec<PathBuf>,
     /// 폴더 입력이면 그 폴더 (출력 하위 구조 계산용). 자식 프로세스는 `--root` 로 받는다.
@@ -334,6 +340,11 @@ impl Common {
     fn from(o: &Opts, need_out: bool) -> Result<Self, String> {
         let input = PathBuf::from(o.positional.get(1).ok_or("입력 경로(스켈레톤 파일 또는 폴더)가 필요합니다.")?);
         let inputs = collect_inputs(&input)?;
+        Self::with_inputs(o, need_out, input, inputs)
+    }
+
+    /// 입력 목록을 직접 준다 (`--batch` 자식: 감독 프로세스가 stdin으로 넘긴 목록).
+    fn with_inputs(o: &Opts, need_out: bool, input: PathBuf, inputs: Vec<PathBuf>) -> Result<Self, String> {
         if inputs.is_empty() {
             return Err("스켈레톤(.skel/.json)을 찾지 못했습니다.".to_string());
         }
@@ -697,12 +708,21 @@ fn run_frames(gl: &glow::Context, o: &Opts, c: &Common) -> Value {
 
 type JobFn = Box<dyn FnOnce(&glow::Context) -> Value>;
 
-/// 숨김 창을 띄워 GL 컨텍스트를 얻고, 첫 프레임에서 작업을 실행한 뒤 창을 닫는다.
+/// GL 컨텍스트에서 작업을 실행한다. Windows는 화면에 아무 창도 띄우지 않는 오프스크린 컨텍스트를 쓴다
+/// (eframe 숨김 창은 첫 프레임 뒤 강제로 보이게 돼서 실행할 때마다 작은 검은 창이 깜빡였다).
+#[cfg(windows)]
+fn run_with_gl(job: JobFn) -> Value {
+    crate::offscreen_gl::run_offscreen(job).unwrap_or_else(|e| error_value(&format!("GL 초기화 실패: {}", e)))
+}
+
+/// (Windows 외) 숨김 창을 띄워 GL 컨텍스트를 얻고, 첫 프레임에서 작업을 실행한 뒤 창을 닫는다.
+#[cfg(not(windows))]
 struct HeadlessApp {
     job: Option<JobFn>,
     out: Arc<Mutex<Option<Value>>>,
 }
 
+#[cfg(not(windows))]
 impl eframe::App for HeadlessApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         if let Some(job) = self.job.take() {
@@ -716,6 +736,7 @@ impl eframe::App for HeadlessApp {
     }
 }
 
+#[cfg(not(windows))]
 fn run_with_gl(job: JobFn) -> Value {
     let out = Arc::new(Mutex::new(None));
     let app = HeadlessApp { job: Some(job), out: out.clone() };
@@ -736,50 +757,121 @@ fn run_with_gl(job: JobFn) -> Value {
     }
 }
 
-/// 자식 프로세스 하나의 (results, skipped).
+/// 입력 하나의 처리 결과 (results, skipped).
 type ChildOutput = (Vec<Value>, Vec<Value>);
 
-/// 자식 프로세스 하나를 돌려 (results, skipped) 를 얻는다.
-fn run_child(exe: &Path, args: &[String], data: &Path) -> ChildOutput {
-    let mut report = Report::default();
-    match Command::new(exe).args(args).output() {
-        Err(e) => report.skip(data, &format!("자식 프로세스 실행 실패: {}", e)),
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            // 자식은 마지막 줄에 JSON 한 덩어리를 출력한다.
-            let parsed = stdout.lines().rev().find_map(|l| serde_json::from_str::<Value>(l.trim()).ok());
-            match parsed {
-                Some(v) if v["ok"] == true => {
-                    report.results.extend(v["results"].as_array().cloned().unwrap_or_default());
-                    report.skipped.extend(v["skipped"].as_array().cloned().unwrap_or_default());
-                }
-                Some(v) => report.skip(data, v["error"].as_str().unwrap_or("알 수 없는 오류")),
-                None => {
-                    let err = String::from_utf8_lossy(&out.stderr);
-                    let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("출력 없음");
-                    report.skip(data, &format!("처리 중 비정상 종료: {}", first.trim()));
-                }
-            }
-        }
+/// 단일 입력 결과 envelope 를 (results, skipped) 로 푼다.
+fn split_envelope(v: &Value, data: &Path) -> ChildOutput {
+    if v["ok"] == true {
+        (
+            v["results"].as_array().cloned().unwrap_or_default(),
+            v["skipped"].as_array().cloned().unwrap_or_default(),
+        )
+    } else {
+        let mut report = Report::default();
+        report.skip(data, v["error"].as_str().unwrap_or("알 수 없는 오류"));
+        (report.results, report.skipped)
     }
+}
+
+fn skipped_only(data: &Path, reason: &str) -> ChildOutput {
+    let mut report = Report::default();
+    report.skip(data, reason);
     (report.results, report.skipped)
 }
 
-/// 폴더 입력: 스켈레톤마다 자식 프로세스로 처리해 크래시를 격리하고, `jobs` 개씩 병렬로 돌려 입력 순서대로 합친다.
+fn child_command(exe: &Path) -> Command {
+    let mut command = Command::new(exe);
+    #[cfg(windows)]
+    {
+        // 부모에 콘솔이 있으면(터미널, MCP의 CREATE_NO_WINDOW 콘솔 등) 자식은 그것을 물려받아 창이 생기지 않는다.
+        // 콘솔이 아예 없는 부모(GUI 프로그램 등)에서만 자식마다 콘솔 창이 새로 뜨므로 그때만 막는다.
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let has_console = unsafe { windows_sys::Win32::System::Console::GetConsoleCP() } != 0;
+        if !has_console {
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+    }
+    command
+}
+
+/// 자식 프로세스 하나에 `items` 를 한꺼번에 맡긴다 (GL 초기화는 자식당 한 번).
+/// 자식은 입력마다 한 줄씩 결과를 내보내므로, 도중에 죽으면(런타임 어서션 등) 결과가 없는 첫 입력을 원인으로
+/// 건너뛰고 나머지는 새 자식으로 이어서 처리한다.
+fn run_batch_worker(exe: &Path, args: &[String], inputs: &[PathBuf], items: &[usize]) -> Vec<(usize, ChildOutput)> {
+    let mut done = Vec::with_capacity(items.len());
+    let mut pending: Vec<usize> = items.to_vec();
+    while !pending.is_empty() {
+        let spawned = child_command(exe)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut child = match spawned {
+            Ok(c) => c,
+            Err(e) => {
+                let reason = format!("자식 프로세스 실행 실패: {}", e);
+                done.extend(pending.iter().map(|&i| (i, skipped_only(&inputs[i], &reason))));
+                break;
+            }
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let list: String = pending.iter().map(|&i| format!("{}\n", inputs[i].to_string_lossy())).collect();
+            let _ = stdin.write_all(list.as_bytes());
+        }
+        let stderr_reader = child.stderr.take().map(|mut e| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = e.read_to_end(&mut buf);
+                String::from_utf8_lossy(&buf).into_owned()
+            })
+        });
+        let mut finished = 0usize;
+        if let Some(stdout) = child.stdout.take() {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue };
+                let Some(k) = v["batchIndex"].as_u64().map(|k| k as usize) else { continue };
+                if k == finished && k < pending.len() {
+                    let i = pending[k];
+                    done.push((i, split_envelope(&v["value"], &inputs[i])));
+                    finished += 1;
+                }
+            }
+        }
+        let _ = child.wait();
+        let err = stderr_reader.and_then(|h| h.join().ok()).unwrap_or_default();
+        if finished >= pending.len() {
+            break;
+        }
+        let crashed = pending[finished];
+        let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("출력 없음");
+        done.push((crashed, skipped_only(&inputs[crashed], &format!("처리 중 비정상 종료: {}", first.trim()))));
+        pending.drain(..=finished);
+    }
+    done
+}
+
+/// 폴더 입력: 입력을 `jobs` 개 자식 프로세스에 나눠 맡겨(크래시 격리) 병렬로 처리하고 입력 순서대로 합친다.
 fn supervise(cmd: &str, o: &Opts, c: &Common, jobs: usize) -> Value {
     let exe = match std::env::current_exe() {
         Ok(e) => e,
         Err(e) => return error_value(&format!("실행 파일 경로 오류: {}", e)),
     };
+    let mut args = o.child_args(cmd, &c.root, &c.root);
+    args.push("--batch".to_string());
+    let workers = jobs.clamp(1, c.inputs.len());
     let slots: Vec<Mutex<Option<ChildOutput>>> = c.inputs.iter().map(|_| Mutex::new(None)).collect();
-    let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        for _ in 0..jobs.clamp(1, c.inputs.len()) {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(data) = c.inputs.get(i) else { break };
-                let res = run_child(&exe, &o.child_args(cmd, data, &c.root), data);
-                *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+        for w in 0..workers {
+            let (exe, args, slots) = (&exe, &args, &slots);
+            // 이름순 입력을 번갈아 나눠 각 자식의 작업량을 비슷하게 맞춘다.
+            let items: Vec<usize> = (w..c.inputs.len()).step_by(workers).collect();
+            scope.spawn(move || {
+                for (i, out) in run_batch_worker(exe, args, &c.inputs, &items) {
+                    *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
+                }
             });
         }
     });
@@ -791,6 +883,38 @@ fn supervise(cmd: &str, o: &Opts, c: &Common, jobs: usize) -> Value {
         }
     }
     report.into_value()
+}
+
+/// 단일 입력 처리 (GL이 필요한 명령은 `gl` 사용).
+fn run_one(cmd: &str, gl: Option<&glow::Context>, o: &Opts, c: &Common) -> Value {
+    match (cmd, gl) {
+        ("info", _) => run_info(c),
+        ("frame", Some(gl)) => run_frame(gl, o, c),
+        ("frames", Some(gl)) => run_frames(gl, o, c),
+        ("sheet", Some(gl)) => run_sheet(gl, o, c),
+        _ => error_value("GL 컨텍스트가 없습니다."),
+    }
+}
+
+/// `--batch` 자식: stdin의 입력 목록을 GL 컨텍스트 하나로 차례로 처리하며 입력마다 한 줄씩 결과를 낸다.
+fn run_batch_child(cmd: String, o: Opts, c: Common) -> Value {
+    let emit = |k: usize, v: Value| {
+        println!("{}", json!({ "batchIndex": k, "value": v }));
+        let _ = std::io::stdout().flush();
+    };
+    let is_info = cmd == "info";
+    let each = move |gl: Option<&glow::Context>| {
+        for (k, data) in c.inputs.iter().enumerate() {
+            let one = Common { inputs: vec![data.clone()], ..c.clone() };
+            emit(k, run_one(&cmd, gl, &o, &one));
+        }
+        json!({ "ok": true, "batchDone": true })
+    };
+    if is_info {
+        each(None)
+    } else {
+        run_with_gl(Box::new(move |gl| each(Some(gl))))
+    }
 }
 
 fn default_jobs() -> usize {
@@ -823,7 +947,17 @@ pub fn run(args: Vec<String>) -> i32 {
         }
     };
 
-    let common = match Common::from(&opts, cmd != "info") {
+    let need_out = cmd != "info";
+    let common = if opts.has("batch") {
+        let mut list = String::new();
+        let _ = std::io::stdin().read_to_string(&mut list);
+        let inputs: Vec<PathBuf> = list.lines().map(str::trim).filter(|l| !l.is_empty()).map(PathBuf::from).collect();
+        let root = PathBuf::from(opts.positional.get(1).cloned().unwrap_or_default());
+        Common::with_inputs(&opts, need_out, root, inputs)
+    } else {
+        Common::from(&opts, need_out)
+    };
+    let common = match common {
         Ok(c) => c,
         Err(e) => {
             println!("{}", error_value(&e));
@@ -832,15 +966,14 @@ pub fn run(args: Vec<String>) -> i32 {
     };
 
     // 파일이 여럿이면 자식 프로세스로 격리해서 처리한다.
-    let value = if common.inputs.len() > 1 {
+    let value = if opts.has("batch") {
+        run_batch_child(cmd, opts, common)
+    } else if common.inputs.len() > 1 {
         supervise(&cmd, &opts, &common, jobs)
+    } else if cmd == "info" {
+        run_info(&common)
     } else {
-        match cmd.as_str() {
-            "info" => run_info(&common),
-            "frame" => run_with_gl(Box::new(move |gl| run_frame(gl, &opts, &common))),
-            "frames" => run_with_gl(Box::new(move |gl| run_frames(gl, &opts, &common))),
-            _ => run_with_gl(Box::new(move |gl| run_sheet(gl, &opts, &common))),
-        }
+        run_with_gl(Box::new(move |gl| run_one(&cmd, Some(gl), &opts, &common)))
     };
     println!("{}", value);
     if value["ok"] == true { 0 } else { 1 }
