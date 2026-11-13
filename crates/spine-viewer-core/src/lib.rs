@@ -5,6 +5,7 @@ pub mod state;
 pub mod recorder;
 pub mod export;
 pub mod headless;
+pub mod offscreen_gl;
 pub mod ui;
 pub mod app;
 
