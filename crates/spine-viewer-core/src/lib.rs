@@ -45,29 +45,23 @@ pub fn setup_korean_fonts(ctx: &egui::Context) {
 }
 
 pub fn run() {
-    let args_vec: Vec<String> = std::env::args().collect();
-    let has_explicit_args = args_vec.len() > 1;
+    let argv: Vec<String> = std::env::args().collect();
+    let has_explicit_args = argv.len() > 1;
 
-    let args: Option<CliArgs> = match CliArgs::parse() {
+    // 인자가 있으면 실패 시 오류를 출력하고 종료한다. 인자가 없으면 빈 환영 화면으로 시작한다.
+    fn fail(msg: String) -> ! {
+        eprintln!("{}", msg);
+        std::process::exit(1);
+    }
+    let args = match CliArgs::parse(&argv) {
         Ok(args) => args,
-        Err(err) => {
-            if has_explicit_args {
-                eprintln!("{}", err);
-                std::process::exit(1);
-            }
-            None
-        }
+        Err(err) if has_explicit_args => fail(err),
+        Err(_) => None,
     };
-
     let app = match SpineViewerApp::new(args) {
         Ok(app) => app,
-        Err(err) => {
-            if has_explicit_args {
-                eprint!("스켈레톤 로드 실패: {}", err);
-                std::process::exit(1);
-            }
-            SpineViewerApp::new(None).unwrap()
-        }
+        Err(err) if has_explicit_args => fail(format!("스켈레톤 로드 실패: {}", err)),
+        Err(_) => SpineViewerApp::new(None).expect("빈 앱 생성은 실패하지 않는다"),
     };
 
     let native_options = eframe::NativeOptions {

@@ -1,6 +1,49 @@
 use eframe::glow::{self, HasContext};
-use std::path::Path;
 use spine_sys_38::{SpineDrawBatch, SpineVertex};
+use std::path::Path;
+
+use crate::spine_wrapper::RenderDataView;
+
+/// 셰이더를 컴파일한다. 실패하면 셰이더 객체를 지우고 로그를 돌려준다.
+unsafe fn compile_shader(gl: &glow::Context, kind: u32, source: &str, label: &str) -> Result<glow::Shader, String> {
+    let shader = gl.create_shader(kind).map_err(|e| e.to_string())?;
+    gl.shader_source(shader, source);
+    gl.compile_shader(shader);
+    if !gl.get_shader_compile_status(shader) {
+        let log = gl.get_shader_info_log(shader);
+        gl.delete_shader(shader);
+        return Err(format!("{} shader compile error: {}", label, log));
+    }
+    Ok(shader)
+}
+
+unsafe fn set_texture_params(gl: &glow::Context) {
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+}
+
+/// Spine 블렌드 모드(0 Normal, 1 Additive, 2 Multiply, 3 Screen)를 GL 블렌드 함수로 설정한다.
+unsafe fn apply_blend_mode(gl: &glow::Context, mode: i32, pma: bool) {
+    match (mode, pma) {
+        // Additive
+        (1, true) => gl.blend_func(glow::ONE, glow::ONE),
+        (1, false) => gl.blend_func(glow::SRC_ALPHA, glow::ONE),
+        // Multiply / Screen (PMA 여부와 무관)
+        (2, _) => gl.blend_func(glow::DST_COLOR, glow::ONE_MINUS_SRC_ALPHA),
+        (3, _) => gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_COLOR),
+        // Normal (및 알 수 없는 값)
+        (_, true) => gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA),
+        // 일반 알파: 색은 SRC_ALPHA로 섞되 알파 채널은 ONE으로 누적해야 투명 FBO에서 a 가 a^2 로 줄지 않는다.
+        (_, false) => gl.blend_func_separate(
+            glow::SRC_ALPHA,
+            glow::ONE_MINUS_SRC_ALPHA,
+            glow::ONE,
+            glow::ONE_MINUS_SRC_ALPHA,
+        ),
+    }
+}
 
 pub struct GlRenderer {
     program: glow::Program,
@@ -51,33 +94,29 @@ void main() {
 }
 "#;
 
-        let vs = gl.create_shader(glow::VERTEX_SHADER).map_err(|e| e.to_string())?;
-        gl.shader_source(vs, vs_source);
-        gl.compile_shader(vs);
-        if !gl.get_shader_compile_status(vs) {
-            let log = gl.get_shader_info_log(vs);
-            return Err(format!("Vertex shader compile error: {}", log));
-        }
-
-        let fs = gl.create_shader(glow::FRAGMENT_SHADER).map_err(|e| e.to_string())?;
-        gl.shader_source(fs, fs_source);
-        gl.compile_shader(fs);
-        if !gl.get_shader_compile_status(fs) {
-            let log = gl.get_shader_info_log(fs);
-            return Err(format!("Fragment shader compile error: {}", log));
-        }
+        let vs = compile_shader(gl, glow::VERTEX_SHADER, vs_source, "Vertex")?;
+        let fs = match compile_shader(gl, glow::FRAGMENT_SHADER, fs_source, "Fragment") {
+            Ok(fs) => fs,
+            Err(e) => {
+                gl.delete_shader(vs);
+                return Err(e);
+            }
+        };
 
         let program = gl.create_program().map_err(|e| e.to_string())?;
         gl.attach_shader(program, vs);
         gl.attach_shader(program, fs);
         gl.link_program(program);
-        if !gl.get_program_link_status(program) {
-            let log = gl.get_program_info_log(program);
-            return Err(format!("Program link error: {}", log));
-        }
-
+        let linked = gl.get_program_link_status(program);
+        gl.detach_shader(program, vs);
+        gl.detach_shader(program, fs);
         gl.delete_shader(vs);
         gl.delete_shader(fs);
+        if !linked {
+            let log = gl.get_program_info_log(program);
+            gl.delete_program(program);
+            return Err(format!("Program link error: {}", log));
+        }
 
         let u_proj = gl.get_uniform_location(program, "u_proj").ok_or("u_proj not found")?;
         let u_texture = gl.get_uniform_location(program, "u_texture").ok_or("u_texture not found")?;
@@ -124,8 +163,9 @@ void main() {
         })
     }
 
+    /// 아틀라스 페이지 이미지를 텍스처로 올리고 각 크기를 돌려준다.
     pub unsafe fn load_textures(&mut self, gl: &glow::Context, paths: &[String]) -> Result<Vec<(i32, i32)>, String> {
-        let mut sizes = Vec::new();
+        let mut sizes = Vec::with_capacity(paths.len());
 
         for path_str in paths {
             let path = Path::new(path_str);
@@ -148,13 +188,10 @@ void main() {
                 0,
                 glow::RGBA,
                 glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(&img.into_raw())),
+                glow::PixelUnpackData::Slice(Some(img.as_raw())),
             );
 
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+            set_texture_params(gl);
 
             gl.bind_texture(glow::TEXTURE_2D, None);
             self.textures.push(tex);
@@ -187,10 +224,7 @@ void main() {
             glow::PixelUnpackData::Slice(None),
         );
 
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+        set_texture_params(gl);
 
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
         gl.framebuffer_texture_2d(
@@ -218,11 +252,16 @@ void main() {
         self.fbo_texture
     }
 
+    /// `generate_mesh` 결과를 그대로 FBO에 그린다.
+    pub unsafe fn render_mesh(&self, gl: &glow::Context, mesh: &RenderDataView<'_>, pma: bool) {
+        self.render_to_fbo(gl, mesh.vertices, mesh.indices, mesh.batches, pma);
+    }
+
     pub unsafe fn render_to_fbo(
         &self,
         gl: &glow::Context,
         vertices: &[SpineVertex],
-        indices: &[u16],
+        indices: &[u32],
         batches: &[SpineDrawBatch],
         pma: bool,
     ) {
@@ -265,7 +304,7 @@ void main() {
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
         let vertex_bytes = std::slice::from_raw_parts(
             vertices.as_ptr() as *const u8,
-            vertices.len() * std::mem::size_of::<SpineVertex>(),
+            std::mem::size_of_val(vertices),
         );
         gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vertex_bytes, glow::DYNAMIC_DRAW);
 
@@ -273,7 +312,7 @@ void main() {
         gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.ebo));
         let index_bytes = std::slice::from_raw_parts(
             indices.as_ptr() as *const u8,
-            indices.len() * std::mem::size_of::<u16>(),
+            std::mem::size_of_val(indices),
         );
         gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, index_bytes, glow::DYNAMIC_DRAW);
 
@@ -289,49 +328,10 @@ void main() {
 
             gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[tex_idx]));
 
-            // Set blend mode (§9.3)
-            // 0: Normal, 1: Additive, 2: Multiply, 3: Screen
-            match batch.blend_mode {
-                0 => {
-                    // Normal
-                    if pma {
-                        gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
-                    } else {
-                        gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-                    }
-                }
-                1 => {
-                    // Additive
-                    if pma {
-                        gl.blend_func(glow::ONE, glow::ONE);
-                    } else {
-                        gl.blend_func(glow::SRC_ALPHA, glow::ONE);
-                    }
-                }
-                2 => {
-                    // Multiply
-                    gl.blend_func(glow::DST_COLOR, glow::ONE_MINUS_SRC_ALPHA);
-                }
-                3 => {
-                    // Screen
-                    gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_COLOR);
-                }
-                _ => {
-                    if pma {
-                        gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
-                    } else {
-                        gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-                    }
-                }
-            }
+            apply_blend_mode(gl, batch.blend_mode, pma);
 
-            let byte_offset = (batch.start_index as usize * std::mem::size_of::<u16>()) as i32;
-            gl.draw_elements(
-                glow::TRIANGLES,
-                batch.index_count as i32,
-                glow::UNSIGNED_SHORT,
-                byte_offset,
-            );
+            let byte_offset = (batch.start_index as usize * std::mem::size_of::<u32>()) as i32;
+            gl.draw_elements(glow::TRIANGLES, batch.index_count as i32, glow::UNSIGNED_INT, byte_offset);
         }
 
         gl.bind_vertex_array(None);
@@ -347,7 +347,7 @@ void main() {
 
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
 
-        let mut raw_pixels = vec![0u8; (w * h * 4) as usize];
+        let mut raw_pixels = vec![0u8; w as usize * h as usize * 4];
         gl.read_pixels(
             0,
             0,
@@ -382,12 +382,10 @@ void main() {
         }
     }
 
-    pub unsafe fn destroy(&self, gl: &glow::Context) {
+    pub unsafe fn destroy(&mut self, gl: &glow::Context) {
+        self.clear_textures(gl);
         gl.delete_framebuffer(self.fbo);
         gl.delete_texture(self.fbo_texture);
-        for tex in &self.textures {
-            gl.delete_texture(*tex);
-        }
         gl.delete_buffer(self.vbo);
         gl.delete_buffer(self.ebo);
         gl.delete_vertex_array(self.vao);

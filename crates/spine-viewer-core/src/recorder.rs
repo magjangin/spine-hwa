@@ -1,4 +1,7 @@
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 pub struct Recorder;
 
@@ -95,34 +98,30 @@ impl Recorder {
         };
 
         if !actual_path.is_dir() {
-            let msg = format!(
-                "The supplied recording path '{}' is not a directory! Check the path for errors and make sure the directory exists.",
+            return Err(format!(
+                "저장 폴더 '{}' 가 없거나 폴더가 아닙니다. 경로를 확인하세요.",
                 actual_path.display()
-            );
-            eprintln!("{}", msg);
-            return Err(msg);
+            ));
         }
 
         Ok(actual_path.to_path_buf())
     }
 
-    /// 알파가 0이 아닌 픽셀의 외접 사각형 `(min_x, min_y, max_x, max_y)` (끝 포함). 완전히 투명하면 None.
+    /// 알파가 `EDGE_ALPHA` 보다 큰 픽셀의 외접 사각형 `(min_x, min_y, max_x, max_y)` (끝 포함). 완전히 투명하면 None.
     pub fn content_bounds(width: u32, height: u32, rgba: &[u8]) -> Option<(u32, u32, u32, u32)> {
-        let (w, h) = (width as usize, height as usize);
-        let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0usize, 0usize);
-        let mut found = false;
-        for y in 0..h {
-            for x in 0..w {
-                if rgba[(y * w + x) * 4 + 3] > EDGE_ALPHA {
-                    found = true;
-                    min_x = min_x.min(x);
-                    max_x = max_x.max(x);
-                    min_y = min_y.min(y);
-                    max_y = max_y.max(y);
-                }
-            }
+        let w = width as usize;
+        if w == 0 || height == 0 {
+            return None;
         }
-        found.then_some((min_x as u32, min_y as u32, max_x as u32, max_y as u32))
+        let mut rect: Option<(usize, usize, usize, usize)> = None;
+        for (y, row) in rgba.chunks_exact(w * 4).take(height as usize).enumerate() {
+            let Some((x0, x1)) = row_extent(row, EDGE_ALPHA) else { continue };
+            rect = Some(match rect {
+                None => (x0, y, x1, y),
+                Some((a, b, c, _)) => (a.min(x0), b, c.max(x1), y),
+            });
+        }
+        rect.map(|(a, b, c, d)| (a as u32, b as u32, c as u32, d as u32))
     }
 
     /// 내용 영역 분석. `trim_shadow`가 켜져 있으면 본체에서 멀리 떨어진 납작한 덩어리(바닥 그림자 등)를 뺀다.
@@ -135,7 +134,16 @@ impl Recorder {
 
         if !trim_shadow {
             let rect = Self::content_bounds(width, height, rgba)?;
-            let area = rgba.chunks_exact(4).filter(|p| p[3] > ALPHA_MIN).count() as u64;
+            // 면적은 내용 사각형 안에서만 세면 된다 (밖은 알파 ≤ EDGE_ALPHA < ALPHA_MIN).
+            let area = (rect.1..=rect.3)
+                .map(|y| {
+                    let row = &rgba[y as usize * w * 4..(y as usize + 1) * w * 4];
+                    row[rect.0 as usize * 4..(rect.2 as usize + 1) * 4]
+                        .chunks_exact(4)
+                        .filter(|p| p[3] > ALPHA_MIN)
+                        .count() as u64
+                })
+                .sum();
             return Some(ContentInfo { rect, area, trimmed: 0 });
         }
 
@@ -225,11 +233,9 @@ impl Recorder {
             max_y = max_y.max(y1);
             for y in y0..=y1 {
                 let row = &rgba[y as usize * w * 4..(y as usize + 1) * w * 4];
-                for x in 0..w {
-                    if row[x * 4 + 3] > EDGE_ALPHA {
-                        min_x = min_x.min(x as u32);
-                        max_x = max_x.max(x as u32);
-                    }
+                if let Some((x0, x1)) = row_extent(row, EDGE_ALPHA) {
+                    min_x = min_x.min(x0 as u32);
+                    max_x = max_x.max(x1 as u32);
                 }
             }
         }
@@ -249,7 +255,7 @@ impl Recorder {
         out
     }
 
-    /// 알파가 0이 아닌 픽셀의 외접 사각형으로 잘라낸다. 완전히 투명하면 None.
+    /// 내용(알파 > `EDGE_ALPHA`) 외접 사각형으로 잘라낸다. 완전히 투명하면 None.
     pub fn crop_to_content(width: u32, height: u32, rgba: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         let rect = Self::content_bounds(width, height, rgba)?;
         let data = Self::crop_rect(width, rgba, rect);
@@ -275,10 +281,8 @@ impl Recorder {
         } else {
             (width, height, rgba_pixels.to_vec())
         };
-        let safe_name = Self::sanitize(anim_name);
-        let path = dir.join(format!("{}_{:.3}s.png", safe_name, time));
-        image::save_buffer(&path, &data, w, h, image::ExtendedColorType::Rgba8)
-            .map_err(|e| format!("저장 실패: {}", e))?;
+        let path = dir.join(format!("{}_{:.3}s.png", Self::sanitize(anim_name), time));
+        Self::save_png(&path, w, h, &data)?;
         Ok(path)
     }
 
@@ -302,26 +306,112 @@ impl Recorder {
             .collect()
     }
 
-    pub fn save_frame(
-        dir: &Path,
-        anim_name: &str,
-        frame_idx: u32,
-        width: u32,
-        height: u32,
-        rgba_pixels: &[u8],
-    ) -> Result<(), String> {
-        let safe_name = Self::sanitize(anim_name);
-        let file_name = format!("{}_{}.png", safe_name, frame_idx);
-        let file_path = dir.join(file_name);
+    /// 녹화 프레임 파일 경로 `<dir>/<애니메이션>_<번호>.png`.
+    pub fn frame_path(dir: &Path, anim_name: &str, frame_idx: u32) -> PathBuf {
+        dir.join(format!("{}_{}.png", Self::sanitize(anim_name), frame_idx))
+    }
 
-        image::save_buffer(
-            &file_path,
-            rgba_pixels,
-            width,
-            height,
-            image::ExtendedColorType::Rgba8,
-        )
-        .map_err(|e| format!("Failed to save frame: {}", e))
+    pub fn save_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+        image::save_buffer(path, rgba, width, height, image::ExtendedColorType::Rgba8)
+            .map_err(|e| format!("저장 실패 ({}): {}", path.display(), e))
+    }
+
+    /// `scale < 1` 이면 Lanczos3로 줄인다 (각 변 최소 1px). 아니면 그대로 돌려준다.
+    pub fn downscale(width: u32, height: u32, rgba: Vec<u8>, scale: f32) -> Result<(u32, u32, Vec<u8>), String> {
+        if scale >= 1.0 {
+            return Ok((width, height, rgba));
+        }
+        let nw = ((width as f32 * scale).round() as u32).max(1);
+        let nh = ((height as f32 * scale).round() as u32).max(1);
+        let img = image::RgbaImage::from_raw(width, height, rgba).ok_or("프레임 버퍼 크기 오류")?;
+        let small = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Lanczos3);
+        Ok((nw, nh, small.into_raw()))
+    }
+}
+
+/// 한 행(RGBA)에서 알파가 `threshold` 보다 큰 첫/마지막 x.
+fn row_extent(row: &[u8], threshold: u8) -> Option<(usize, usize)> {
+    let mut alphas = row.chunks_exact(4).map(|p| p[3]);
+    let first = alphas.position(|a| a > threshold)?;
+    let last = row.chunks_exact(4).rposition(|p| p[3] > threshold).unwrap_or(first);
+    Some((first, last))
+}
+
+/// 녹화용 백그라운드 PNG 저장기. PNG 압축(프레임당 수십 ms)을 UI 스레드에서 빼서 여러 스레드로 돌린다.
+/// 큐가 가득 차면 `submit` 이 기다리므로(배압) 메모리는 `queue` 프레임 분량으로 묶인다.
+pub struct PngWriter {
+    tx: Option<SyncSender<PngJob>>,
+    workers: Vec<JoinHandle<()>>,
+    errors: Arc<Mutex<Vec<String>>>,
+}
+
+struct PngJob {
+    path: PathBuf,
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    unpremultiply: bool,
+}
+
+impl PngWriter {
+    pub fn new() -> Self {
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 4);
+        let (tx, rx) = sync_channel::<PngJob>(threads * 2);
+        let rx = Arc::new(Mutex::new(rx));
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let workers = (0..threads)
+            .map(|_| {
+                let rx: Arc<Mutex<Receiver<PngJob>>> = rx.clone();
+                let errors = errors.clone();
+                std::thread::spawn(move || loop {
+                    let job = match rx.lock() {
+                        Ok(r) => r.recv(),
+                        Err(_) => return,
+                    };
+                    let Ok(mut job) = job else { return };
+                    if job.unpremultiply {
+                        Recorder::unpremultiply(&mut job.pixels);
+                    }
+                    if let Err(e) = Recorder::save_png(&job.path, job.width, job.height, &job.pixels) {
+                        if let Ok(mut errs) = errors.lock() {
+                            errs.push(e);
+                        }
+                    }
+                })
+            })
+            .collect();
+        Self { tx: Some(tx), workers, errors }
+    }
+
+    pub fn submit(&self, path: PathBuf, width: u32, height: u32, pixels: Vec<u8>, unpremultiply: bool) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(PngJob { path, width, height, pixels, unpremultiply });
+        }
+    }
+
+    /// 남은 프레임을 모두 저장할 때까지 기다리고, 실패한 저장의 오류 목록을 돌려준다.
+    pub fn finish(mut self) -> Vec<String> {
+        self.join();
+        std::mem::take(&mut *self.errors.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn join(&mut self) {
+        self.tx.take();
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+    }
+}
+
+impl Default for PngWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for PngWriter {
+    fn drop(&mut self) {
+        self.join();
     }
 }
 
@@ -366,6 +456,42 @@ mod tests {
         // 끄면 항상 전체
         let info = Recorder::analyze_content(40, 300, &far, false).unwrap();
         assert_eq!(info.rect.3, 209);
+    }
+
+    #[test]
+    fn content_bounds_ignores_faint_alpha_and_handles_empty() {
+        let (w, h) = (5u32, 4u32);
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        px[((1 * w + 3) * 4 + 3) as usize] = 1; // EDGE_ALPHA 이하 -> 무시
+        assert!(Recorder::content_bounds(w, h, &px).is_none());
+        px[((2 * w + 1) * 4 + 3) as usize] = 200;
+        px[((3 * w + 4) * 4 + 3) as usize] = 2;
+        assert_eq!(Recorder::content_bounds(w, h, &px), Some((1, 2, 4, 3)));
+        let info = Recorder::analyze_content(w, h, &px, false).unwrap();
+        assert_eq!((info.rect, info.area), ((1, 2, 4, 3), 1));
+    }
+
+    #[test]
+    fn png_writer_saves_all_frames() {
+        let dir = std::env::temp_dir().join(format!("sv_pngwriter_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let writer = PngWriter::new();
+        for i in 0..6 {
+            writer.submit(Recorder::frame_path(&dir, "a:b", i), 2, 1, vec![10, 20, 30, 128, 0, 0, 0, 0], true);
+        }
+        assert!(writer.finish().is_empty());
+        let img = image::open(dir.join("a_b_5.png")).unwrap().to_rgba8();
+        assert_eq!(img.get_pixel(0, 0).0, [20, 40, 60, 128]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn downscale_keeps_min_one_pixel() {
+        let (w, h, buf) = Recorder::downscale(10, 2, vec![255u8; 10 * 2 * 4], 0.1).unwrap();
+        assert_eq!((w, h, buf.len()), (1, 1, 4));
+        let (w, h, _) = Recorder::downscale(10, 2, vec![0u8; 80], 1.0).unwrap();
+        assert!(Recorder::downscale(10, 2, vec![0u8; 3], 0.5).is_err());
+        assert_eq!((w, h), (10, 2));
     }
 
     #[test]
