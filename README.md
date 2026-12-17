@@ -1,3 +1,5 @@
+[한국어](README.md) · [English](README.en.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md)
+
 # Spine 3.8.99 Viewer & Headless CLI (`spine-hwa`)
 
 > **Rust + Spine 3.8.99 공식 C++ 런타임 기반의 고속 스파인 뷰어, 배치 렌더러 CLI 및 AI MCP 서버**
