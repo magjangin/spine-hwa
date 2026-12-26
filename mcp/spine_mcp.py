@@ -292,6 +292,8 @@ def tool_contact_sheet(a):
     if not result.get("ok"):
         return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=1)}], "isError": True}
     cell = int(a.get("cell", 140))
+    if cell < 16 or cell > 1024:
+        raise ValueError("cell 은 16~1024 사이 정수여야 합니다.")
     sheets, images = [], []
     for entry in result["results"]:
         pages = make_contact_pages(entry, out, cell)
@@ -325,6 +327,25 @@ def _pair_path(path):
     return p if os.path.isfile(p) else None
 
 
+_WIN_RESERVED = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
+
+def _safe_output_stem(name):
+    parts = [p for p in str(name or "").replace("\\", "/").split("/") if p]
+    cleaned = parts[-1] if parts else ""
+    cleaned = "".join("_" if (ord(ch) < 32 or ch in '<>:"/\\|?*') else ch for ch in cleaned).rstrip(". ")
+    if not cleaned or cleaned in (".", ".."):
+        return "output"
+    base = cleaned.split(".", 1)[0].rstrip(". ").upper()
+    if base in _WIN_RESERVED:
+        cleaned = "_" + cleaned
+    return cleaned
+
+
 def tool_render_recipe(a):
     from concurrent.futures import ThreadPoolExecutor
 
@@ -335,6 +356,11 @@ def tool_render_recipe(a):
         entries = data.get("entries") if isinstance(data, dict) else data
     if not entries:
         raise RuntimeError("entries 또는 recipe_file 이 필요합니다.")
+    if not isinstance(entries, list):
+        raise ValueError("entries 는 배열이어야 합니다.")
+    for idx, e in enumerate(entries):
+        if not isinstance(e, dict) or not e.get("path"):
+            raise ValueError("entries[%d] 에는 path 문자열이 필요합니다." % idx)
     out = a["out"]
     os.makedirs(out, exist_ok=True)
 
@@ -359,7 +385,7 @@ def tool_render_recipe(a):
         if skin == "all":
             args += ["--out", out, "--skin", "all"]
         else:
-            name = e.get("name") or (stem + ("__" + skin if skin else ""))
+            name = _safe_output_stem(e.get("name") or (stem + ("__" + skin if skin else "")))
             args += ["--out", os.path.join(out, name + ".png")]
             if skin:
                 args += ["--skin", skin]
