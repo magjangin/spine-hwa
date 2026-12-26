@@ -13,8 +13,9 @@ if (!(Test-Path $OutDir)) {
     New-Item -ItemType Directory -Path $OutDir | Out-Null
 }
 
-$TargetExe = "target\$Configuration\sv-3-8.exe"
-$TargetCli = "target\$Configuration\sv-cli.exe"
+$TargetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
+$TargetExe = Join-Path $TargetRoot "$Configuration\sv-3-8.exe"
+$TargetCli = Join-Path $TargetRoot "$Configuration\sv-cli.exe"
 $Dst1 = Join-Path $OutDir "sv-3.8.exe"
 $Dst2 = Join-Path $OutDir "SpineViewer.exe"
 $Dst3 = Join-Path $OutDir "sv-cli.exe"

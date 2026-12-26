@@ -91,6 +91,9 @@ pub(super) fn is_skeleton_file(p: &Path) -> bool {
 
 /// 소수 `digits` 자리로 반올림 (JSON 출력용).
 pub(super) fn round_to(v: f32, digits: i32) -> f64 {
+    if !v.is_finite() {
+        return 0.0;
+    }
     let m = 10f64.powi(digits);
     (v as f64 * m).round() / m
 }

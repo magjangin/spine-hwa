@@ -89,7 +89,7 @@ pub fn run(args: Vec<String>) -> i32 {
         return 2;
     }
     let jobs = match opts.num("jobs", default_jobs() as f32) {
-        Ok(v) => (v as usize).max(1),
+        Ok(v) => v.clamp(1.0, 32.0) as usize,
         Err(e) => {
             println!("{}", error_value(&e));
             return 1;

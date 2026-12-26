@@ -23,9 +23,10 @@ pub(super) fn collect_inputs(root: &Path) -> Result<Vec<PathBuf>, String> {
         let rd = std::fs::read_dir(&dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
         for entry in rd.flatten() {
             let p = entry.path();
-            if p.is_dir() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
                 stack.push(p);
-            } else if is_skeleton_file(&p) {
+            } else if ft.is_file() && is_skeleton_file(&p) {
                 found.push(p);
             }
         }
@@ -186,6 +187,9 @@ pub(super) fn set_view(
         }
     }
     let b = sk.compute_max_bounds(anim, 0.016)?;
+    if !b.x.is_finite() || !b.y.is_finite() || !b.width.is_finite() || !b.height.is_finite() {
+        return Err("바운드 계산 결과가 유효한 숫자가 아닙니다.".to_string());
+    }
     let (w, h) = ((b.width.ceil() as i32).max(1), (b.height.ceil() as i32).max(1));
     if w > 16384 || h > 16384 {
         return Err(format!("바운드가 너무 큽니다: {}x{}", w, h));

@@ -100,7 +100,11 @@ mod imp {
                     let p = wglGetProcAddress(name.as_ptr() as *const u8).map_or(0, |f| f as usize);
                     // wglGetProcAddress 는 GL 1.1 함수에 대해 null(또는 1/2/3/-1)을 돌려주므로 opengl32.dll 에서 찾는다.
                     if matches!(p, 0 | 1 | 2 | 3 | usize::MAX) {
-                        GetProcAddress(opengl32, name.as_ptr() as *const u8).map_or(std::ptr::null(), |f| f as *const c_void)
+                        if opengl32.is_null() {
+                            std::ptr::null()
+                        } else {
+                            GetProcAddress(opengl32, name.as_ptr() as *const u8).map_or(std::ptr::null(), |f| f as *const c_void)
+                        }
                     } else {
                         p as *const c_void
                     }

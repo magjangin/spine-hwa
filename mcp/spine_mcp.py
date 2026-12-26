@@ -328,7 +328,7 @@ def _pair_path(path):
 
 
 _WIN_RESERVED = frozenset(
-    {"CON", "PRN", "AUX", "NUL"}
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
     | {f"COM{i}" for i in range(1, 10)}
     | {f"LPT{i}" for i in range(1, 10)}
 )
@@ -410,7 +410,8 @@ def tool_render_recipe(a):
         reason = (r.get("skipped") or [{}])[0].get("reason") or r.get("error") or "알 수 없는 오류"
         return {"path": e["path"], "ok": False, "error": reason}
 
-    with ThreadPoolExecutor(max_workers=max(1, int(a.get("workers", 4)))) as ex:
+    workers = min(32, max(1, int(a.get("workers", 4))))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
         results = list(ex.map(one, expanded))
     done = [r for r in results if r["ok"]]
     summary = {"ok": True, "requested": len(expanded), "rendered": sum(len(r["outputs"]) for r in done),

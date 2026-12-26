@@ -174,7 +174,9 @@ void main() {
                 .to_rgba8();
 
             let (w, h) = img.dimensions();
-            sizes.push((w as i32, h as i32));
+            let wi = i32::try_from(w).map_err(|_| format!("텍스처 너비 범위 초과: {}", w))?;
+            let hi = i32::try_from(h).map_err(|_| format!("텍스처 높이 범위 초과: {}", h))?;
+            sizes.push((wi, hi));
 
             let tex = gl.create_texture().map_err(|e| e.to_string())?;
             gl.bind_texture(glow::TEXTURE_2D, Some(tex));
@@ -183,8 +185,8 @@ void main() {
                 glow::TEXTURE_2D,
                 0,
                 glow::RGBA as i32,
-                w as i32,
-                h as i32,
+                wi,
+                hi,
                 0,
                 glow::RGBA,
                 glow::UNSIGNED_BYTE,
@@ -325,13 +327,26 @@ void main() {
             if tex_idx >= self.textures.len() {
                 continue;
             }
+            let start = batch.start_index as usize;
+            let count = batch.index_count as usize;
+            if count == 0 || start.checked_add(count).is_none_or(|end| end > indices.len()) {
+                continue;
+            }
+            let Some(byte_offset) = start
+                .checked_mul(std::mem::size_of::<u32>())
+                .and_then(|n| i32::try_from(n).ok())
+            else {
+                continue;
+            };
+            let Ok(draw_count) = i32::try_from(count) else {
+                continue;
+            };
 
             gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[tex_idx]));
 
             apply_blend_mode(gl, batch.blend_mode, pma);
 
-            let byte_offset = (batch.start_index as usize * std::mem::size_of::<u32>()) as i32;
-            gl.draw_elements(glow::TRIANGLES, batch.index_count as i32, glow::UNSIGNED_INT, byte_offset);
+            gl.draw_elements(glow::TRIANGLES, draw_count, glow::UNSIGNED_INT, byte_offset);
         }
 
         gl.bind_vertex_array(None);
@@ -345,9 +360,16 @@ void main() {
             return Vec::new();
         }
 
+        let (Some(row_bytes), Some(total_bytes)) = (
+            (w as usize).checked_mul(4),
+            (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)),
+        ) else {
+            return Vec::new();
+        };
+
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
 
-        let mut raw_pixels = vec![0u8; w as usize * h as usize * 4];
+        let mut raw_pixels = vec![0u8; total_bytes];
         gl.read_pixels(
             0,
             0,
@@ -361,7 +383,6 @@ void main() {
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
 
         // OpenGL reads from bottom-to-top, so flip vertically in-place for PNG saving
-        let row_bytes = (w * 4) as usize;
         let total_h = h as usize;
         let half_h = total_h / 2;
         let mut temp_row = vec![0u8; row_bytes];

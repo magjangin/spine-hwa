@@ -57,7 +57,13 @@ pub(super) fn find_largest(gl: &glow::Context, renderer: &GlRenderer, sk: &Spine
         }
         t += step;
     }
-    let (_, tt, mut px) = best.expect("최소 1번은 샘플링한다");
+    let Some((_, tt, mut px)) = best else {
+        let mut px = render_pose_raw(gl, renderer, sk, 0.0, pma);
+        if pma {
+            Recorder::unpremultiply(&mut px);
+        }
+        return (px, 0.0);
+    };
     if pma {
         Recorder::unpremultiply(&mut px);
     }
@@ -99,7 +105,9 @@ pub(super) fn run_frame(gl: &glow::Context, o: &Opts, c: &Common) -> Value {
                 let (px, used_time) = if largest {
                     find_largest(gl, renderer, sk, size, trim, c.pma)
                 } else {
-                    let tt = time.min(sk.get_duration());
+                    let raw_dur = sk.get_duration();
+                    let dur = if raw_dur.is_finite() && raw_dur > 0.0 { raw_dur } else { 0.0 };
+                    let tt = time.min(dur);
                     let px = render_pose(gl, renderer, sk, tt, c.pma);
                     // 시간을 따로 지정하지 않았는데 그 시점이 비어 있으면(예: in_/out_ 연출 첫 프레임) 가장 큰 시점으로 대신한다.
                     if !time_explicit && Recorder::analyze_content(size.0, size.1, &px, trim).is_none() {
@@ -174,7 +182,7 @@ pub(super) fn run_sheet(gl: &glow::Context, o: &Opts, c: &Common) -> Value {
                 sheet.save(&png)?;
                 let json_path = dir.join(format!("{}.json", base));
                 if write_json {
-                    std::fs::write(&json_path, info.json(&format!("{}.png", base)))
+                    Recorder::write_bytes_atomic(&json_path, info.json(&format!("{}.png", base)).as_bytes())
                         .map_err(|e| format!("json 저장 실패: {}", e))?;
                 }
                 Ok(json!({
@@ -212,7 +220,7 @@ pub(super) fn run_frames(gl: &glow::Context, o: &Opts, c: &Common) -> Value {
         Err(e) => return error_value(&e),
     };
     let samples = match o.num("samples", 5.0) {
-        Ok(v) => (v as u32).clamp(1, 24),
+        Ok(v) => v.clamp(1.0, 24.0) as u32,
         Err(e) => return error_value(&e),
     };
     let wanted: Option<Vec<String>> = o
@@ -251,7 +259,8 @@ pub(super) fn run_frames(gl: &glow::Context, o: &Opts, c: &Common) -> Value {
                         continue;
                     }
                 };
-                let dur = sk.get_duration();
+                let raw_dur = sk.get_duration();
+                let dur = if raw_dur.is_finite() && raw_dur > 0.0 { raw_dur } else { 0.0 };
                 let mut frames = Vec::new();
                 for i in 0..samples {
                     let t = if samples == 1 { 0.0 } else { dur * i as f32 / samples as f32 };

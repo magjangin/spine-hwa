@@ -22,7 +22,7 @@ Rust 2021(`eframe` 0.37 + `glow` OpenGL) + C++17(`cc-rs`)로 공식 Spine 3.8.99
   - `bin/sv-3.8.exe`: GUI 뷰어
   - `bin/sv-cli.exe`: 헤드리스 CLI (`sv-cli info|frame|frames|sheet <스켈레톤|폴더> ...`)
 - **MCP 등록 (`.mcp.json`)**: `claude mcp add spine-viewer -- python "H:\source\repos\spine hwa\mcp\spine_mcp.py"`
-- **단위 테스트**: `recorder.rs` 스냅샷·크롭 단위 테스트 (`cargo test`)
+- **단위 테스트**: `recorder.rs` 스냅샷·크롭·원자적 저장, `export.rs` JSON 이스케이프·비유한수 가드, `headless` 옵션·문자열 추출 단위 테스트 (`cargo test`)
 
 ## 상세 문서 라우팅 (docs/handover/)
 

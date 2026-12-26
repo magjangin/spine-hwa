@@ -1,5 +1,6 @@
 #include "spine_bridge_internal.hpp"
 
+#include <climits>
 #include <cstring>
 
 using namespace spine;
@@ -11,14 +12,20 @@ public:
         *length = 0;
         FILE* file = open_utf8_rb(path.buffer());
         if (!file) return nullptr;
-        fseek(file, 0, SEEK_END);
+        if (fseek(file, 0, SEEK_END) != 0) {
+            fclose(file);
+            return nullptr;
+        }
         long size = ftell(file);
-        fseek(file, 0, SEEK_SET);
-        if (size <= 0) {
+        if (size <= 0 || size > INT_MAX || fseek(file, 0, SEEK_SET) != 0) {
             fclose(file);
             return nullptr;
         }
         char* data = SpineExtension::alloc<char>((size_t)size, __FILE__, __LINE__);
+        if (!data) {
+            fclose(file);
+            return nullptr;
+        }
         size_t read = fread(data, 1, (size_t)size, file);
         fclose(file);
         *length = (int)read;

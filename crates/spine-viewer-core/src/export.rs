@@ -54,20 +54,23 @@ pub struct SheetResult {
 
 impl SheetResult {
     pub fn json(&self, image_name: &str) -> String {
-        format!(
-            "{{\n  \"image\": \"{}\",\n  \"frameWidth\": {},\n  \"frameHeight\": {},\n  \"offsetX\": {},\n  \"offsetY\": {},\n  \"scale\": {},\n  \"columns\": {},\n  \"rows\": {},\n  \"frameCount\": {},\n  \"fps\": {},\n  \"duration\": {}\n}}\n",
-            image_name,
-            self.cell_w,
-            self.cell_h,
-            self.offset_x,
-            self.offset_y,
-            self.scale,
-            self.cols,
-            self.rows,
-            self.count,
-            self.fps,
-            self.duration
-        )
+        let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let value = serde_json::json!({
+            "image": image_name,
+            "frameWidth": self.cell_w,
+            "frameHeight": self.cell_h,
+            "offsetX": self.offset_x,
+            "offsetY": self.offset_y,
+            "scale": finite(self.scale),
+            "columns": self.cols,
+            "rows": self.rows,
+            "frameCount": self.count,
+            "fps": finite(self.fps),
+            "duration": finite(self.duration),
+        });
+        let mut s = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string());
+        s.push('\n');
+        s
     }
 }
 
@@ -80,14 +83,25 @@ pub fn render_sheet(
     opts: &SheetOptions,
     restore_time: f32,
 ) -> Result<(SheetBuilder, SheetResult), String> {
-    let (fbo_w, fbo_h) = (renderer.fbo_width as u32, renderer.fbo_height as u32);
-    if fbo_w == 0 || fbo_h == 0 {
+    if renderer.fbo_width <= 0 || renderer.fbo_height <= 0 {
         return Err("렌더 영역이 비어 있습니다.".to_string());
+    }
+    let (fbo_w, fbo_h) = (renderer.fbo_width as u32, renderer.fbo_height as u32);
+    if !opts.fps.is_finite() {
+        return Err("FPS는 유한한 숫자여야 합니다.".to_string());
+    }
+    if !opts.scale.is_finite() {
+        return Err("배율은 유한한 숫자여야 합니다.".to_string());
     }
 
     let fps = opts.fps.clamp(1.0, 60.0);
-    let duration = sk.get_duration().max(0.001);
-    let count = ((duration * fps).ceil() as u32).max(1);
+    let raw_duration = sk.get_duration();
+    let duration = if raw_duration.is_finite() { raw_duration.max(0.001) } else { 0.001 };
+    let count_f = (duration as f64 * fps as f64).ceil();
+    if !count_f.is_finite() || count_f > 100_000.0 {
+        return Err("시트 프레임 수가 너무 많습니다. FPS 또는 애니메이션 길이를 확인하세요.".to_string());
+    }
+    let count = (count_f as u32).max(1);
 
     // 1패스에서 렌더한 프레임을 (총 256MB 이하면) 그대로 보관해 2패스의 같은 프레임 재렌더를 없앤다.
     const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
@@ -121,14 +135,17 @@ pub fn render_sheet(
     let cols = opts.cols.clamp(1, count);
     let rows = count.div_ceil(cols);
 
-    // 사용자 배율, 그리고 한계(한 변/총 픽셀)를 넘으면 자동으로 더 줄인다.
-    let full_w = (src_w * cols) as f32;
-    let full_h = (src_h * rows) as f32;
-    let fit_side = (SheetBuilder::MAX_SIDE as f32 / full_w).min(SheetBuilder::MAX_SIDE as f32 / full_h);
-    let fit_area = (SheetBuilder::MAX_PIXELS as f32 / (full_w * full_h)).sqrt();
-    let scale = opts.scale.clamp(0.01, 1.0).min(fit_side).min(fit_area);
-    let cell_w = ((src_w as f32 * scale).round() as u32).max(1);
-    let cell_h = ((src_h as f32 * scale).round() as u32).max(1);
+    // 사용자 배율, 그리고 한계(한 변/총 픽셀)를 넘으면 자동으로 더 줄인다 (u32 오버플로우 방지 위해 f64 계산).
+    let full_w = src_w as f64 * cols as f64;
+    let full_h = src_h as f64 * rows as f64;
+    let fit_side = (SheetBuilder::MAX_SIDE as f64 / full_w).min(SheetBuilder::MAX_SIDE as f64 / full_h);
+    let fit_area = (SheetBuilder::MAX_PIXELS as f64 / (full_w * full_h)).sqrt();
+    let scale = (opts.scale.clamp(0.01, 1.0) as f64).min(fit_side).min(fit_area) as f32;
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err("시트 배율 계산에 실패했습니다.".to_string());
+    }
+    let cell_w = ((src_w as f64 * scale as f64).round() as u32).max(1);
+    let cell_h = ((src_h as f64 * scale as f64).round() as u32).max(1);
     let mut sheet = SheetBuilder::new(cell_w, cell_h, cols, rows)?;
 
     // 2패스: 각 프레임을 합집합 영역으로 잘라(필요하면 축소해) 시트에 배치.
@@ -168,4 +185,31 @@ pub fn render_sheet(
             duration,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sheet_result_json_escapes_image_name_and_guards_non_finite() {
+        let r = SheetResult {
+            cell_w: 64,
+            cell_h: 64,
+            offset_x: 0,
+            offset_y: 0,
+            scale: f32::NAN,
+            cols: 2,
+            rows: 1,
+            count: 2,
+            fps: f32::INFINITY,
+            duration: 1.5,
+        };
+        let raw = r.json("a\"b\\c\n_sheet.png");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("유효한 JSON이어야 한다");
+        assert_eq!(parsed["image"], "a\"b\\c\n_sheet.png");
+        assert_eq!(parsed["scale"], 0.0);
+        assert_eq!(parsed["fps"], 0.0);
+        assert_eq!(parsed["frameWidth"], 64);
+    }
 }

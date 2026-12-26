@@ -1,7 +1,12 @@
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub struct Recorder;
 
@@ -36,20 +41,28 @@ impl SheetBuilder {
     pub const MAX_PIXELS: u64 = 100_000_000;
 
     pub fn new(cell_w: u32, cell_h: u32, cols: u32, rows: u32) -> Result<Self, String> {
-        let w = cell_w as u64 * cols as u64;
-        let h = cell_h as u64 * rows as u64;
-        if w > Self::MAX_SIDE as u64 || h > Self::MAX_SIDE as u64 || w * h > Self::MAX_PIXELS + Self::MAX_PIXELS / 50 {
+        if cell_w == 0 || cell_h == 0 || cols == 0 || rows == 0 {
+            return Err("시트 셀 크기와 행/열 수는 1 이상이어야 합니다.".to_string());
+        }
+        let w = (cell_w as u64).checked_mul(cols as u64).ok_or("시트 너비 계산 오버플로우")?;
+        let h = (cell_h as u64).checked_mul(rows as u64).ok_or("시트 높이 계산 오버플로우")?;
+        let pixels_total = w.checked_mul(h).ok_or("시트 픽셀 수 계산 오버플로우")?;
+        if w > Self::MAX_SIDE as u64 || h > Self::MAX_SIDE as u64 || pixels_total > Self::MAX_PIXELS + Self::MAX_PIXELS / 50 {
             return Err(format!(
                 "시트 크기 {}x{} 가 한계({})를 넘습니다. 열 수/FPS를 조정하세요.",
                 w, h, Self::MAX_SIDE
             ));
         }
+        let byte_len = pixels_total
+            .checked_mul(4)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or("시트 버퍼 크기 오버플로우")?;
         Ok(Self {
             cell_w,
             cell_h,
             cols,
             rows,
-            pixels: vec![0u8; (w * h * 4) as usize],
+            pixels: vec![0u8; byte_len],
         })
     }
 
@@ -63,8 +76,12 @@ impl SheetBuilder {
 
     /// `index` 번째 셀에 셀 크기의 RGBA 프레임을 복사한다.
     pub fn blit(&mut self, index: u32, frame: &[u8]) {
+        if self.cols == 0 || index >= self.cols.saturating_mul(self.rows) {
+            return;
+        }
         let (cw, ch) = (self.cell_w as usize, self.cell_h as usize);
-        if frame.len() < cw * ch * 4 {
+        let Some(cell_bytes) = cw.checked_mul(ch).and_then(|n| n.checked_mul(4)) else { return };
+        if frame.len() < cell_bytes {
             return;
         }
         let sheet_w = self.width() as usize;
@@ -78,14 +95,7 @@ impl SheetBuilder {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        image::save_buffer(
-            path,
-            &self.pixels,
-            self.width(),
-            self.height(),
-            image::ExtendedColorType::Rgba8,
-        )
-        .map_err(|e| format!("저장 실패: {}", e))
+        Recorder::save_png(path, self.width(), self.height(), &self.pixels)
     }
 }
 
@@ -130,6 +140,10 @@ impl Recorder {
         const ALPHA_MIN: u8 = 8; // 덩어리 구분용 (이보다 옅은 번짐은 무시)
         const MERGE_GAP: u32 = 8; // 이 정도 빈 줄은 같은 덩어리로 본다
         const SHADOW_GAP: u32 = 20; // 본체와 최소 이만큼(1x 픽셀) 떨어져야 그림자 후보 (아래 비율과 큰 쪽)
+        let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        if width == 0 || height == 0 || rgba.len() < expected {
+            return None;
+        }
         let (w, h) = (width as usize, height as usize);
 
         if !trim_shadow {
@@ -193,13 +207,16 @@ impl Recorder {
                     .max_by_key(|(_, s)| s.area)
                     .map(|(i, _)| i)
             };
-            let main = pick(true).or_else(|| pick(false)).unwrap();
+            let Some(main) = pick(true).or_else(|| pick(false)) else {
+                let rect = Self::content_bounds(width, height, rgba)?;
+                return Some(ContentInfo { rect, area: 0, trimmed: 0 });
+            };
             for (i, s) in segs.iter().enumerate() {
                 if i == main {
                     continue;
                 }
                 let m = &segs[main];
-                let dist = if s.y0 > m.y1 { s.y0 - m.y1 } else if m.y0 > s.y1 { m.y0 - s.y1 } else { 0 };
+                let dist = if s.y0 > m.y1 { s.y0 - m.y1 } else { m.y0.saturating_sub(s.y1) };
                 let need = SHADOW_GAP.max(((m.y1 - m.y0 + 1) as f32 * 0.15) as u32) /* 실측: 본체 높이의 약 15%보다 멀면 뺀다 */;
                 if dist >= need && is_flat(s) {
                     keep[i] = false;
@@ -272,16 +289,21 @@ impl Recorder {
         height: u32,
         rgba_pixels: &[u8],
     ) -> Result<PathBuf, String> {
-        if rgba_pixels.is_empty() {
-            return Err("렌더 결과가 비어 있습니다.".to_string());
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| "이미지 크기 오버플로우".to_string())?;
+        if rgba_pixels.is_empty() || rgba_pixels.len() < expected {
+            return Err("렌더 결과가 비어 있거나 크기가 올바르지 않습니다.".to_string());
         }
         let (w, h, data) = if crop {
             Self::crop_to_content(width, height, rgba_pixels)
                 .ok_or_else(|| "이 시점에는 보이는 픽셀이 없습니다.".to_string())?
         } else {
-            (width, height, rgba_pixels.to_vec())
+            (width, height, rgba_pixels[..expected].to_vec())
         };
-        let path = dir.join(format!("{}_{:.3}s.png", Self::sanitize(anim_name), time));
+        let safe_time = if time.is_finite() { time } else { 0.0 };
+        let path = dir.join(format!("{}_{:.3}s.png", Self::sanitize(anim_name), safe_time));
         Self::save_png(&path, w, h, &data)?;
         Ok(path)
     }
@@ -323,7 +345,7 @@ impl Recorder {
             .to_ascii_uppercase();
         let is_reserved = matches!(
             stem.as_str(),
-            "CON" | "PRN" | "AUX" | "NUL"
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
                 | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
                 | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
         );
@@ -338,13 +360,64 @@ impl Recorder {
         dir.join(format!("{}_{}.png", Self::sanitize(anim_name), frame_idx))
     }
 
+    /// 동일 디렉터리 임시 파일에 쓰고 동기화한 뒤 원자적으로 교체한다. 실패 시 임시 파일을 삭제한다.
+    pub fn write_atomic(path: &Path, write_fn: impl FnOnce(&mut BufWriter<File>) -> Result<(), String>) -> Result<(), String> {
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("out");
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dir.join(format!(".{}.{}.{}.tmp", stem, std::process::id(), seq));
+
+        let result = (|| -> Result<(), String> {
+            let file = File::create(&tmp_path)
+                .map_err(|e| format!("임시 파일 생성 실패 ({}): {}", tmp_path.display(), e))?;
+            let mut writer = BufWriter::new(file);
+            write_fn(&mut writer)?;
+            writer.flush().map_err(|e| format!("파일 쓰기 플러시 실패 ({}): {}", path.display(), e))?;
+            let file = writer.into_inner().map_err(|e| format!("파일 버퍼 해제 실패 ({}): {}", path.display(), e))?;
+            file.sync_all().map_err(|e| format!("파일 동기화 실패 ({}): {}", path.display(), e))?;
+            drop(file);
+            std::fs::rename(&tmp_path, path)
+                .map_err(|e| format!("파일 교체 실패 ({}): {}", path.display(), e))
+        })();
+
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        result
+    }
+
+    pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+        Self::write_atomic(path, |w| {
+            w.write_all(bytes).map_err(|e| format!("저장 실패 ({}): {}", path.display(), e))
+        })
+    }
+
     pub fn save_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
-        image::save_buffer(path, rgba, width, height, image::ExtendedColorType::Rgba8)
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| format!("저장 실패 ({}): 이미지 크기 오버플로우", path.display()))?;
+        if width == 0 || height == 0 || rgba.len() < expected {
+            return Err(format!("저장 실패 ({}): 프레임 버퍼 크기 오류", path.display()));
+        }
+        Self::write_atomic(path, |w| {
+            image::write_buffer_with_format(
+                w,
+                &rgba[..expected],
+                width,
+                height,
+                image::ExtendedColorType::Rgba8,
+                image::ImageFormat::Png,
+            )
             .map_err(|e| format!("저장 실패 ({}): {}", path.display(), e))
+        })
     }
 
     /// `scale < 1` 이면 Lanczos3로 줄인다 (각 변 최소 1px). 아니면 그대로 돌려준다.
     pub fn downscale(width: u32, height: u32, rgba: Vec<u8>, scale: f32) -> Result<(u32, u32, Vec<u8>), String> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(format!("배율이 올바르지 않습니다: {}", scale));
+        }
         if scale >= 1.0 {
             return Ok((width, height, rgba));
         }
@@ -450,12 +523,15 @@ mod tests {
     fn sheet_places_cells_in_grid() {
         let mut sheet = SheetBuilder::new(2, 2, 2, 2).unwrap();
         for i in 0..3u32 {
-            sheet.blit(i, &vec![(i + 1) as u8; 2 * 2 * 4]);
+            sheet.blit(i, &[(i + 1) as u8; 2 * 2 * 4]);
         }
         let w = sheet.width() as usize;
         let at = |x: usize, y: usize| sheet.pixels[(y * w + x) * 4];
         assert_eq!((at(0, 0), at(2, 0), at(0, 2), at(2, 2)), (1, 2, 3, 0));
         assert!(SheetBuilder::new(9000, 10, 2, 1).is_err());
+        assert!(SheetBuilder::new(0, 2, 2, 2).is_err());
+        assert!(SheetBuilder::new(2, 2, 0, 2).is_err());
+        assert!(SheetBuilder::new(2, 2, 2, 0).is_err());
     }
 
     fn blocks(w: u32, h: u32, rows: &[(u32, u32)]) -> Vec<u8> {
@@ -489,7 +565,7 @@ mod tests {
     fn content_bounds_ignores_faint_alpha_and_handles_empty() {
         let (w, h) = (5u32, 4u32);
         let mut px = vec![0u8; (w * h * 4) as usize];
-        px[((1 * w + 3) * 4 + 3) as usize] = 1; // EDGE_ALPHA 이하 -> 무시
+        px[((w + 3) * 4 + 3) as usize] = 1; // EDGE_ALPHA 이하 -> 무시
         assert!(Recorder::content_bounds(w, h, &px).is_none());
         px[((2 * w + 1) * 4 + 3) as usize] = 200;
         px[((3 * w + 4) * 4 + 3) as usize] = 2;
@@ -518,6 +594,9 @@ mod tests {
         assert_eq!((w, h, buf.len()), (1, 1, 4));
         let (w, h, _) = Recorder::downscale(10, 2, vec![0u8; 80], 1.0).unwrap();
         assert!(Recorder::downscale(10, 2, vec![0u8; 3], 0.5).is_err());
+        assert!(Recorder::downscale(10, 2, vec![0u8; 80], f32::NAN).is_err());
+        assert!(Recorder::downscale(10, 2, vec![0u8; 80], 0.0).is_err());
+        assert!(Recorder::downscale(10, 2, vec![0u8; 80], -1.0).is_err());
         assert_eq!((w, h), (10, 2));
     }
 
@@ -548,10 +627,32 @@ mod tests {
     #[test]
     fn sanitize_handles_windows_reserved_and_edge_cases() {
         assert_eq!(Recorder::sanitize("CON"), "_CON");
+        assert_eq!(Recorder::sanitize("conin$"), "_conin$");
+        assert_eq!(Recorder::sanitize("CONOUT$.png"), "_CONOUT$.png");
         assert_eq!(Recorder::sanitize("nul.txt"), "_nul.txt");
         assert_eq!(Recorder::sanitize("com1."), "_com1");
         assert_eq!(Recorder::sanitize("a:b*c\x01. "), "a_b_c_");
         assert_eq!(Recorder::sanitize("... "), "output");
         assert_eq!(Recorder::sanitize("standby"), "standby");
+    }
+
+    #[test]
+    fn analyze_content_handles_short_buffer() {
+        assert!(Recorder::analyze_content(10, 10, &[0u8; 4], true).is_none());
+        assert!(Recorder::analyze_content(10, 10, &[0u8; 4], false).is_none());
+    }
+
+    #[test]
+    fn save_png_writes_atomically_without_leftover_tmp() {
+        let dir = std::env::temp_dir().join(format!("sv_atomic_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("frame.png");
+        Recorder::save_png(&target, 1, 1, &[255, 0, 0, 255]).unwrap();
+        Recorder::save_png(&target, 1, 1, &[0, 255, 0, 255]).unwrap();
+        let img = image::open(&target).unwrap().to_rgba8();
+        assert_eq!(img.get_pixel(0, 0).0, [0, 255, 0, 255]);
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

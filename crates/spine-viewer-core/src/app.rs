@@ -145,8 +145,14 @@ impl SpineViewerApp {
         let anim_name = self.state.current_animation.clone();
         let bounds = self.sk().compute_max_bounds(&anim_name, BOUNDS_PRECISION)?;
 
+        if !bounds.x.is_finite() || !bounds.y.is_finite() || !bounds.width.is_finite() || !bounds.height.is_finite() {
+            return Err("바운드 계산 결과가 유효한 숫자가 아닙니다.".to_string());
+        }
         let w = bounds.width.max(1.0);
         let h = bounds.height.max(1.0);
+        if w > 16384.0 || h > 16384.0 {
+            return Err(format!("바운드가 너무 큽니다: {:.0}x{:.0}", w, h));
+        }
         self.fbo_size = (w as i32, h as i32);
         self.state.texture_size = (w, h);
 
@@ -192,8 +198,11 @@ impl SpineViewerApp {
         let png_path = dir.join(format!("{}.png", stem));
         sheet.save(&png_path)?;
         if self.state.sheet_json {
-            std::fs::write(dir.join(format!("{}.json", stem)), info.json(&format!("{}.png", stem)))
-                .map_err(|e| format!("json 저장 실패: {}", e))?;
+            Recorder::write_bytes_atomic(
+                &dir.join(format!("{}.json", stem)),
+                info.json(&format!("{}.png", stem)).as_bytes(),
+            )
+            .map_err(|e| format!("json 저장 실패: {}", e))?;
         }
         Ok(format!(
             "저장됨: {} ({}프레임, 셀 {}x{}, 시트 {}x{}, 배율 {:.0}%)",
@@ -211,6 +220,9 @@ impl SpineViewerApp {
     fn save_current_frame(&self) -> Result<PathBuf, String> {
         let dir = Recorder::validate_path(&self.state.recording_path)?;
         let renderer = self.renderer.as_ref().ok_or("렌더러가 초기화되지 않았습니다.")?;
+        if renderer.fbo_width <= 0 || renderer.fbo_height <= 0 {
+            return Err("렌더 영역이 비어 있습니다.".to_string());
+        }
         let gl = self.gl_context.as_ref().ok_or("GL 컨텍스트가 없습니다.")?;
         let mut pixels = unsafe { renderer.read_fbo_pixels(gl) };
         if self.state.use_premultiply_alpha {
@@ -261,6 +273,14 @@ impl SpineViewerApp {
                 return;
             }
         };
+        if !self.state.recording_fps.is_finite() || self.state.recording_fps <= 0.0 {
+            self.error = Some("녹화 FPS는 0보다 큰 유한한 숫자여야 합니다.".to_string());
+            return;
+        }
+        if !self.state.render_scale.is_finite() || self.state.render_scale <= 0.0 {
+            self.error = Some("해상도 배율은 0보다 큰 유한한 숫자여야 합니다.".to_string());
+            return;
+        }
         self.state.recording_path = dir.to_string_lossy().into_owned();
         self.state.is_recording = true;
         self.state.current_recording_frame = 0;
@@ -299,25 +319,33 @@ impl SpineViewerApp {
     /// 방금 그린 FBO를 녹화 프레임으로 넘기고 다음 프레임 시점으로 진행한다. 끝까지 가면 녹화를 마친다.
     fn record_current_frame(&mut self) {
         if let (Some(gl), Some(renderer), Some(writer)) = (&self.gl_context, &self.renderer, &self.recording_writer) {
-            let pixels = unsafe { renderer.read_fbo_pixels(gl) };
-            let path = Recorder::frame_path(
-                Path::new(&self.state.recording_path),
-                &self.state.current_animation,
-                self.state.current_recording_frame,
-            );
-            // PMA 복원과 PNG 압축은 저장 스레드에서 한다.
-            writer.submit(
-                path,
-                renderer.fbo_width as u32,
-                renderer.fbo_height as u32,
-                pixels,
-                self.state.use_premultiply_alpha,
-            );
+            if renderer.fbo_width > 0 && renderer.fbo_height > 0 {
+                let pixels = unsafe { renderer.read_fbo_pixels(gl) };
+                let path = Recorder::frame_path(
+                    Path::new(&self.state.recording_path),
+                    &self.state.current_animation,
+                    self.state.current_recording_frame,
+                );
+                // PMA 복원과 PNG 압축은 저장 스레드에서 한다.
+                writer.submit(
+                    path,
+                    renderer.fbo_width as u32,
+                    renderer.fbo_height as u32,
+                    pixels,
+                    self.state.use_premultiply_alpha,
+                );
+            }
         }
-        self.state.current_recording_frame += 1;
-        self.sk().update(1.0 / self.state.recording_fps.max(0.01));
+        self.state.current_recording_frame = self.state.current_recording_frame.saturating_add(1);
+        let fps = if self.state.recording_fps.is_finite() {
+            self.state.recording_fps.max(0.01)
+        } else {
+            30.0
+        };
+        self.sk().update(1.0 / fps);
         self.state.time = self.sk().get_time();
-        if self.state.time >= self.sk().get_duration() {
+        let dur = self.sk().get_duration();
+        if !dur.is_finite() || self.state.time >= dur {
             self.finish_recording();
         }
     }

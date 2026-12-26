@@ -23,7 +23,7 @@ bool spine_compute_max_bounds(SpineHandle handle, const char* anim_name, float p
     Animation* anim = inst->skeletonData->findAnimation(String(anim_name));
     if (!anim) return false;
 
-    if (precision <= 0.0f) precision = 0.016f;
+    if (!(precision > 0.0f) || !std::isfinite(precision)) precision = 0.016f;
 
     inst->skeleton->setX(0.0f);
     inst->skeleton->setY(0.0f);
@@ -31,6 +31,7 @@ bool spine_compute_max_bounds(SpineHandle handle, const char* anim_name, float p
     spine_update(handle, 0.0f);
 
     float duration = anim->getDuration();
+    if (!std::isfinite(duration) || duration < 0.0f) duration = 0.0f;
     float min_x = 1e9f, min_y = 1e9f, max_x = -1e9f, max_y = -1e9f;
     bool has_bounds = false;
 
@@ -38,13 +39,19 @@ bool spine_compute_max_bounds(SpineHandle handle, const char* anim_name, float p
         const SpineRenderData* rd = spine_generate_mesh(handle, false);
         if (rd && rd->vertex_count > 0) {
             float vx0 = 1e9f, vy0 = 1e9f, vx1 = -1e9f, vy1 = -1e9f;
+            bool any_finite = false;
             for (uint32_t i = 0; i < rd->vertex_count; ++i) {
-                vx0 = std::min(vx0, rd->vertices[i].x);
-                vy0 = std::min(vy0, rd->vertices[i].y);
-                vx1 = std::max(vx1, rd->vertices[i].x);
-                vy1 = std::max(vy1, rd->vertices[i].y);
+                float vx = rd->vertices[i].x;
+                float vy = rd->vertices[i].y;
+                if (!std::isfinite(vx) || !std::isfinite(vy)) continue;
+                vx0 = std::min(vx0, vx);
+                vy0 = std::min(vy0, vy);
+                vx1 = std::max(vx1, vx);
+                vy1 = std::max(vy1, vy);
+                any_finite = true;
             }
-            float cur_w = vx1 - vx0, cur_h = vy1 - vy0;
+            float cur_w = any_finite ? (vx1 - vx0) : 0.0f;
+            float cur_h = any_finite ? (vy1 - vy0) : 0.0f;
             if (cur_w > 0.0f && cur_h > 0.0f) {
                 min_x = has_bounds ? std::min(min_x, vx0) : vx0;
                 min_y = has_bounds ? std::min(min_y, vy0) : vy0;

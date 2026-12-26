@@ -1,11 +1,16 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde_json::Value;
 
 use super::cli::{Common, Opts, Report, error_value};
+
+/// 자식 프로세스가 한 항목에 대해 이 시간 동안 응답이 없으면 멈춘 것으로 간주해 강제 종료한다.
+const CHILD_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// 입력 하나의 처리 결과 (results, skipped).
 pub(super) type ChildOutput = (Vec<Value>, Vec<Value>);
@@ -67,10 +72,12 @@ pub(super) fn run_batch_worker(exe: &Path, args: &[String], inputs: &[PathBuf], 
                 break;
             }
         };
-        if let Some(mut stdin) = child.stdin.take() {
+        let stdin_writer = child.stdin.take().map(|mut stdin| {
             let list: String = pending.iter().map(|&i| format!("{}\n", inputs[i].to_string_lossy())).collect();
-            let _ = stdin.write_all(list.as_bytes());
-        }
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(list.as_bytes());
+            })
+        });
         let stderr_reader = child.stderr.take().map(|mut e| {
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
@@ -78,26 +85,56 @@ pub(super) fn run_batch_worker(exe: &Path, args: &[String], inputs: &[PathBuf], 
                 String::from_utf8_lossy(&buf).into_owned()
             })
         });
-        let mut finished = 0usize;
-        if let Some(stdout) = child.stdout.take() {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue };
-                let Some(k) = v["batchIndex"].as_u64().map(|k| k as usize) else { continue };
-                if k == finished && k < pending.len() {
-                    let i = pending[k];
-                    done.push((i, split_envelope(&v["value"], &inputs[i])));
-                    finished += 1;
+        let (tx, rx) = channel::<String>();
+        let stdout_reader = child.stdout.take().map(|stdout| {
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
                 }
+            })
+        });
+        let mut finished = 0usize;
+        let mut timed_out = false;
+        while finished < pending.len() {
+            match rx.recv_timeout(CHILD_IDLE_TIMEOUT) {
+                Ok(line) => {
+                    let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue };
+                    let Some(k) = v["batchIndex"].as_u64().map(|k| k as usize) else { continue };
+                    if k == finished && k < pending.len() {
+                        let i = pending[k];
+                        done.push((i, split_envelope(&v["value"], &inputs[i])));
+                        finished += 1;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
         let _ = child.wait();
+        if let Some(h) = stdin_writer {
+            let _ = h.join();
+        }
+        if let Some(h) = stdout_reader {
+            let _ = h.join();
+        }
         let err = stderr_reader.and_then(|h| h.join().ok()).unwrap_or_default();
         if finished >= pending.len() {
             break;
         }
         let crashed = pending[finished];
-        let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("출력 없음");
-        done.push((crashed, skipped_only(&inputs[crashed], &format!("처리 중 비정상 종료: {}", first.trim()))));
+        let reason = if timed_out {
+            format!("처리 시간 초과 ({}초)", CHILD_IDLE_TIMEOUT.as_secs())
+        } else {
+            let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("출력 없음");
+            format!("처리 중 비정상 종료: {}", first.trim())
+        };
+        done.push((crashed, skipped_only(&inputs[crashed], &reason)));
         pending.drain(..=finished);
     }
     done
