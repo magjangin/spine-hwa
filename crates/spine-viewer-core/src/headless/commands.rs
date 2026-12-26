@@ -40,7 +40,8 @@ pub(super) fn run_info(c: &Common) -> Value {
 /// 본체 면적이 가장 큰 시점을 찾는다 (최대 150개 시점 샘플링, 1/30초 간격 이상).
 /// 샘플은 알파만 보면 되므로 PMA 복원 없이 분석하고, 고른 프레임만 복원한다.
 pub(super) fn find_largest(gl: &glow::Context, renderer: &GlRenderer, sk: &SpineSkeleton, size: (u32, u32), trim: bool, pma: bool) -> (Vec<u8>, f32) {
-    let dur = sk.get_duration();
+    let raw_dur = sk.get_duration();
+    let dur = if raw_dur.is_finite() && raw_dur > 0.0 { raw_dur } else { 0.0 };
     let step = (dur / 150.0).max(1.0 / 30.0);
     let mut best: Option<(u64, f32, Vec<u8>)> = None;
     let mut t = 0.0f32;

@@ -39,7 +39,15 @@ impl Opts {
     pub(super) fn num(&self, key: &str, default: f32) -> Result<f32, String> {
         match self.flags.get(key) {
             None => Ok(default),
-            Some(v) => v.parse::<f32>().map_err(|_| format!("--{} 는 숫자여야 합니다: {}", key, v)),
+            Some(v) => {
+                let parsed = v
+                    .parse::<f32>()
+                    .map_err(|_| format!("--{} 는 숫자여야 합니다: {}", key, v))?;
+                if !parsed.is_finite() {
+                    return Err(format!("--{} 는 유한한 숫자여야 합니다: {}", key, v));
+                }
+                Ok(parsed)
+            }
         }
     }
 

@@ -149,6 +149,9 @@ mod tests {
         assert_eq!(a.iter().filter(|x| *x == "--root").count(), 1);
         assert_eq!(a.last().unwrap(), "root");
         assert!(Opts::parse(&s(&["frame", "--out"])).is_err());
+        let bad = Opts::parse(&s(&["frame", "dir", "--scale", "NaN", "--fps", "inf"])).unwrap();
+        assert!(bad.num("scale", 1.0).is_err());
+        assert!(bad.num("fps", 24.0).is_err());
     }
 
     #[test]

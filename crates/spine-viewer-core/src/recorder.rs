@@ -299,11 +299,38 @@ impl Recorder {
         }
     }
 
-    /// 파일명에 쓸 수 없는 문자를 `_` 로 바꾼다.
+    /// 파일명에 쓸 수 없는 문자·제어 문자를 `_` 로 바꾸고, Windows 예약명·끝 점/공백을 정제한다.
     pub fn sanitize(name: &str) -> String {
-        name.chars()
-            .map(|c| if r#"\/:*?"<>|"#.contains(c) { '_' } else { c })
-            .collect()
+        let mut cleaned: String = name
+            .chars()
+            .map(|c| {
+                if c.is_control() || r#"\/:*?"<>|"#.contains(c) {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        cleaned = cleaned.trim_end_matches(['.', ' ']).to_string();
+        if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+            return "output".to_string();
+        }
+        let stem = cleaned
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(['.', ' '])
+            .to_ascii_uppercase();
+        let is_reserved = matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL"
+                | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+                | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+        );
+        if is_reserved {
+            cleaned.insert(0, '_');
+        }
+        cleaned
     }
 
     /// 녹화 프레임 파일 경로 `<dir>/<애니메이션>_<번호>.png`.
@@ -516,5 +543,15 @@ mod tests {
         assert_eq!(data[3], 255); // 좌상단 = (1,1)
         assert_eq!(data[(3 * 4) + 3], 255); // 우하단 = (2,2)
         assert!(Recorder::crop_to_content(w, h, &vec![0u8; px.len()]).is_none());
+    }
+
+    #[test]
+    fn sanitize_handles_windows_reserved_and_edge_cases() {
+        assert_eq!(Recorder::sanitize("CON"), "_CON");
+        assert_eq!(Recorder::sanitize("nul.txt"), "_nul.txt");
+        assert_eq!(Recorder::sanitize("com1."), "_com1");
+        assert_eq!(Recorder::sanitize("a:b*c\x01. "), "a_b_c_");
+        assert_eq!(Recorder::sanitize("... "), "output");
+        assert_eq!(Recorder::sanitize("standby"), "standby");
     }
 }
