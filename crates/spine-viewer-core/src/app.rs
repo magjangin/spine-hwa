@@ -49,6 +49,21 @@ impl SpineViewerApp {
         Ok(app)
     }
 
+    /// 실행 인자(실행 파일 위에 끌어다 놓은 파일 포함)로 앱을 만든다. 열지 못하면 빈 화면으로 시작해 까닭을 창에 띄운다.
+    /// 배포본은 콘솔이 없어서, 오류를 출력하고 끝내면 아무 일도 없었던 것처럼 보인다.
+    pub fn from_argv(argv: &[String]) -> Self {
+        let error = match CliArgs::parse(argv).and_then(Self::new) {
+            Ok(app) => return app,
+            Err(e) => format!("스켈레톤 로드 실패:\n{}", e),
+        };
+        let mut app = Self::new(None).expect("빈 앱 생성은 실패하지 않는다");
+        if argv.len() > 1 {
+            eprintln!("{}", error);
+            app.error = Some(error);
+        }
+        app
+    }
+
     fn sk(&self) -> &SpineSkeleton {
         self.skeleton.as_ref().expect("skeleton not loaded")
     }
@@ -597,5 +612,22 @@ impl eframe::App for SpineViewerApp {
             unsafe { renderer.destroy(gl) };
         }
         self.renderer = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().copied().map(String::from).collect()
+    }
+
+    #[test]
+    fn failed_open_from_argv_is_shown_in_the_window() {
+        let app = SpineViewerApp::from_argv(&argv(&["sv", "없는 폴더/없는 모델.skel"]));
+        assert!(app.skeleton.is_none());
+        assert!(app.error.as_deref().is_some_and(|e| e.contains(".atlas")));
+        assert!(SpineViewerApp::from_argv(&argv(&["sv"])).error.is_none());
     }
 }
