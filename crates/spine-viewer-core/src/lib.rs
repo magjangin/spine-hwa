@@ -9,7 +9,6 @@ pub mod offscreen_gl;
 pub mod ui;
 pub mod app;
 
-use cli::CliArgs;
 use app::SpineViewerApp;
 
 pub fn setup_korean_fonts(ctx: &egui::Context) {
@@ -47,23 +46,7 @@ pub fn setup_korean_fonts(ctx: &egui::Context) {
 
 pub fn run() {
     let argv: Vec<String> = std::env::args().collect();
-    let has_explicit_args = argv.len() > 1;
-
-    // 인자가 있으면 실패 시 오류를 출력하고 종료한다. 인자가 없으면 빈 환영 화면으로 시작한다.
-    fn fail(msg: String) -> ! {
-        eprintln!("{}", msg);
-        std::process::exit(1);
-    }
-    let args = match CliArgs::parse(&argv) {
-        Ok(args) => args,
-        Err(err) if has_explicit_args => fail(err),
-        Err(_) => None,
-    };
-    let app = match SpineViewerApp::new(args) {
-        Ok(app) => app,
-        Err(err) if has_explicit_args => fail(format!("스켈레톤 로드 실패: {}", err)),
-        Err(_) => SpineViewerApp::new(None).expect("빈 앱 생성은 실패하지 않는다"),
-    };
+    let app = SpineViewerApp::from_argv(&argv);
 
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -73,7 +56,7 @@ pub fn run() {
         ..Default::default()
     };
 
-    let _ = eframe::run_native(
+    let result = eframe::run_native(
         "Spine 3.8.99 Viewer",
         native_options,
         Box::new(move |cc| {
@@ -81,4 +64,14 @@ pub fn run() {
             Ok(Box::new(app))
         }),
     );
+    // 배포본은 콘솔이 없어, 창을 만들지 못하면(OpenGL 드라이버 문제 등) 아무 말 없이 꺼진 것처럼 보인다.
+    if let Err(e) = result {
+        eprintln!("창을 열지 못했습니다: {}", e);
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("Spine 3.8.99 Viewer")
+            .set_description(format!("창을 열지 못했습니다. 그래픽 드라이버(OpenGL)를 확인하세요.\n\n{}", e))
+            .show();
+        std::process::exit(1);
+    }
 }

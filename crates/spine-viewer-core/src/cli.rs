@@ -64,6 +64,12 @@ impl CliArgs {
         }
 
         if args.len() == 3 {
+            // 두 파일을 함께 exe 위에 드롭하면 탐색기가 순서를 정하므로, 확장자로 짝을 알 수 있으면 그것을 따른다.
+            let pair = [PathBuf::from(&args[1]), PathBuf::from(&args[2])];
+            let is_pair = pair.iter().any(|p| ext_of(p) == "atlas") && pair.iter().any(|p| is_data_ext(&ext_of(p)));
+            if is_pair {
+                return resolve_paths(&pair).map(Some);
+            }
             // Binary mode: argv[1] = atlas, argv[2] = skel
             return Ok(Some(Self {
                 atlas_path: PathBuf::from(&args[1]),
@@ -91,5 +97,30 @@ impl CliArgs {
             data_path: PathBuf::from(&args[2]),
             is_json: false,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> CliArgs {
+        let argv: Vec<String> = std::iter::once("sv").chain(args.iter().copied()).map(String::from).collect();
+        CliArgs::parse(&argv).unwrap().unwrap()
+    }
+
+    #[test]
+    fn two_files_are_paired_by_extension_in_any_order() {
+        for args in [["모델/a.atlas", "모델/a.skel"], ["모델/a.skel", "모델/a.atlas"]] {
+            let a = parse(&args);
+            assert_eq!((a.atlas_path, a.data_path, a.is_json), ("모델/a.atlas".into(), "모델/a.skel".into(), false));
+        }
+        assert!(parse(&["a.json", "a.atlas"]).is_json);
+    }
+
+    #[test]
+    fn unknown_extensions_keep_the_documented_order() {
+        let a = parse(&["a.atlas.txt", "a.skel.bytes"]);
+        assert_eq!((a.atlas_path, a.data_path, a.is_json), ("a.atlas.txt".into(), "a.skel.bytes".into(), false));
     }
 }
