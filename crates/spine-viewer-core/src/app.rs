@@ -42,6 +42,9 @@ pub struct SpineViewerApp {
     recording_writer: Option<PngWriter>,
     /// 단일 프레임/시트 PNG 인코딩 및 디스크 저장 백그라운드 작업
     export_task: Option<ExportTask>,
+    /// 마지막으로 FBO에 그린 상태 키 (일시정지 중 UI 상호작용 시 불필요한 메시/FBO 재렌더 방지)
+    last_render_key: Option<(u32, u32, u32, bool, i32, i32)>,
+    render_dirty: bool,
 }
 
 impl SpineViewerApp {
@@ -57,6 +60,8 @@ impl SpineViewerApp {
             last_frame_time: std::time::Instant::now(),
             recording_writer: None,
             export_task: None,
+            last_render_key: None,
+            render_dirty: true,
         };
         if let Some(args) = args {
             let skeleton = SpineSkeleton::load(&args.atlas_path, &args.data_path, args.is_json)?;
@@ -198,6 +203,7 @@ impl SpineViewerApp {
         self.sk().set_animation(&anim_name, self.state.loop_);
         self.sk().set_loop(self.state.loop_);
         self.sk().set_time(0.0);
+        self.render_dirty = true;
         Ok(())
     }
 
@@ -416,6 +422,7 @@ impl SpineViewerApp {
         // 바운드 재계산이 시간을 0으로 돌릴 수 있으므로 슬라이더를 실제 포즈 시간에 맞춘다.
         self.sk().update(0.0);
         self.state.time = self.sk().get_time();
+        self.render_dirty = true;
     }
 
     /// 방금 그린 FBO를 녹화 프레임으로 넘기고 다음 프레임 시점으로 진행한다. 끝까지 가면 녹화를 마친다.
@@ -475,6 +482,7 @@ impl SpineViewerApp {
         if let Some(new_time) = action.time_changed {
             self.sk().set_time(new_time);
             self.sk().update(0.0);
+            self.render_dirty = true;
         }
         if action.start_recording && !self.state.is_recording {
             self.start_recording();
@@ -648,10 +656,9 @@ impl eframe::App for SpineViewerApp {
         self.sk().set_position(self.state.position.0, self.state.position.1);
 
         // 4. 포즈 갱신 (녹화 중이면 직전 녹화 프레임에서 이미 다음 시점으로 진행해 둠)
+        let active_anim = !self.state.paused || self.state.is_recording;
         if !self.state.is_recording {
-            if self.state.paused {
-                self.sk().update(0.0); // 시간은 흐르지 않고 포즈만 갱신
-            } else {
+            if !self.state.paused {
                 self.sk().update(dt);
                 self.state.time = self.sk().get_time();
             }
@@ -660,8 +667,27 @@ impl eframe::App for SpineViewerApp {
         // 5. FBO 렌더 (화면 표시와 녹화/저장이 같은 결과를 공유한다)
         let pma = self.state.use_premultiply_alpha;
         if let (Some(gl), Some(renderer)) = (&self.gl_context, &self.renderer) {
-            let mesh = self.sk().generate_mesh(pma);
-            unsafe { renderer.render_mesh(gl, &mesh, pma) };
+            let render_key = (
+                self.state.time.to_bits(),
+                self.state.position.0.to_bits(),
+                self.state.position.1.to_bits(),
+                pma,
+                renderer.fbo_width,
+                renderer.fbo_height,
+            );
+            let need_render = active_anim
+                || self.render_dirty
+                || self.last_render_key != Some(render_key)
+                || save_frame;
+            if need_render {
+                if self.state.paused && !self.state.is_recording {
+                    self.sk().update(0.0);
+                }
+                let mesh = self.sk().generate_mesh(pma);
+                unsafe { renderer.render_mesh(gl, &mesh, pma) };
+                self.last_render_key = Some(render_key);
+                self.render_dirty = false;
+            }
         }
 
         if self.state.is_recording {
@@ -678,6 +704,7 @@ impl eframe::App for SpineViewerApp {
                     self.state.sheet_status = Some(format!("저장 실패: {}", e));
                 }
                 // 시트 렌더가 FBO에 마지막 프레임을 남기므로 다음 프레임에 원래 포즈로 다시 그린다.
+                self.render_dirty = true;
                 ctx.request_repaint();
             }
         }
