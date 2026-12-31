@@ -1,5 +1,7 @@
 # spine hwa (AGENTS.md)
 
+> 최종 갱신일 2026-12-31. 배치 자식 프로세스 `CREATE_NO_WINDOW` 강화, `SidePanel` NFC 필터 검색, 비동기 내보내기 및 `bin/` 재배포를 반영했다.
+
 **Spine 3.8.99 전용 Rust 뷰어 · 헤드리스 배치 CLI · AI MCP 서버** (`crates/spine-sys-38`, `crates/spine-viewer-core`, `crates/sv-38`).
 Rust 2021(`eframe` 0.37 + `glow` OpenGL) + C++17(`cc-rs`)로 공식 Spine 3.8.99 C++ 런타임을 직결해 `.skel`/`.json`/`.atlas`(뮤즈대쉬 등)를 단일 실행 파일(`bin/SpineViewer.exe`, `bin/sv-3.8.exe`, `bin/sv-cli.exe`)로 렌더·추출한다.
 
@@ -12,6 +14,11 @@ Rust 2021(`eframe` 0.37 + `glow` OpenGL) + C++17(`cc-rs`)로 공식 Spine 3.8.99
 5. **시트 캐시·한계·파일명 정제**: 애니메이션 시트는 2패스 `sheet_crop`(256MB 이하 프레임 캐시)으로 셀 크기를 통일하고 `MAX_SIDE`(16384px)/`MAX_PIXELS`(1억) 초과 시 자동 축소하며, 파일명은 `Recorder::sanitize`로 금지 문자를 `_`로 치환한다.
 6. **헤드리스 GL & 배치 크래시 격리**: `sv-cli`는 `offscreen_gl.rs`의 비노출 1x1 Win32 GL 컨텍스트를 쓰고, 폴더 배치는 `--batch` 자식 프로세스 격리로 아틀라스 불일치 `assert` 크래시 시 해당 입력만 건너뛴다.
 7. **좌측 비가림 UI & 초기 일시정지**: 모든 GUI 조작은 좌측 `SidePanel`에 배치해 중앙 캐릭터를 가리지 않으며, 모델 로드 시 0번 프레임 일시정지(`paused: true`)로 대기한다.
+
+## 2026-12-31 감사·보강 요약
+- **배치 자식 프로세스 `CREATE_NO_WINDOW` 강화 (`headless/batch.rs`):** 모든 파이프 입출력을 리디렉션하는 `--batch` 자식에 부모 콘솔 유무(`GetConsoleCP`)와 무관하게 항상 `CREATE_NO_WINDOW`(`0x0800_0000`)를 적용해 콘솔 팝업 및 Windows Terminal `0x800700e8` 오류 가능성을 제거했다. 미사용 `Win32_System_Console` feature를 `Win32_Globalization`으로 교체했다.
+- **`SidePanel` NFC 정규화 필터 (`state.rs`, `ui.rs`):** 애니메이션·스킨 선택 콤보박스 상단에 검색 입력창과 초기화(`×`) 버튼을 추가하고, Windows `NormalizeString(NormalizationC)` 기반 NFC 정규화·대소문자 무시 매칭으로 NFD 한글/일본어 이름도 검색되게 했다(단위 테스트 포함).
+- **반복 내보내기 UI 응답성 보강 (`app.rs`, `state.rs`, `ui.rs`):** 단일 프레임/시트 내보내기의 GL FBO 캡처는 메인 스레드에서 유지하고, PNG 인코딩·JSON 원자적 저장을 백그라운드 `ExportTask`로 분리했다. 저장 중 버튼 비활성화(`is_exporting`)로 중복 클릭/정지를 막고 `on_exit`에서 진행 중인 저장 완료를 대기한다.
 
 ## 빌드 · 테스트 · 실행
 

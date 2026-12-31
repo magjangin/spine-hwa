@@ -28,6 +28,7 @@ pub struct AppState {
     pub sheet_crop: bool,
     pub sheet_scale: f32,
     pub sheet_status: Option<String>,
+    pub is_exporting: bool,
 
     // View & Display
     pub draw_border: bool,
@@ -36,9 +37,11 @@ pub struct AppState {
     pub is_panning: bool,
     pub last_mouse_pos: Option<(f32, f32)>,
 
-    // Lists
+    // Lists & Filters
     pub animations: Vec<String>,
     pub skins: Vec<String>,
+    pub anim_filter: String,
+    pub skin_filter: String,
 }
 
 impl Default for AppState {
@@ -70,6 +73,7 @@ impl Default for AppState {
             sheet_crop: true,
             sheet_scale: 1.0,
             sheet_status: None,
+            is_exporting: false,
 
             draw_border: false,
             texture_size: (0.0, 0.0),
@@ -79,6 +83,8 @@ impl Default for AppState {
 
             animations: Vec::new(),
             skins: Vec::new(),
+            anim_filter: String::new(),
+            skin_filter: String::new(),
         }
     }
 }

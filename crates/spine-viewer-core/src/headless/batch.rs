@@ -39,14 +39,11 @@ pub(super) fn child_command(exe: &Path) -> Command {
     let mut command = Command::new(exe);
     #[cfg(windows)]
     {
-        // 부모에 콘솔이 있으면(터미널, MCP의 CREATE_NO_WINDOW 콘솔 등) 자식은 그것을 물려받아 창이 생기지 않는다.
-        // 콘솔이 아예 없는 부모(GUI 프로그램 등)에서만 자식마다 콘솔 창이 새로 뜨므로 그때만 막는다.
+        // 배치 자식은 stdin/stdout/stderr를 모두 파이프로 연결하므로 콘솔을 물려받을 필요가 없다.
+        // Windows 콘솔 팝업 및 Windows Terminal(conpty) 0x800700e8 오류를 막기 위해 항상 CREATE_NO_WINDOW를 지정한다.
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let has_console = unsafe { windows_sys::Win32::System::Console::GetConsoleCP() } != 0;
-        if !has_console {
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
+        command.creation_flags(CREATE_NO_WINDOW);
     }
     command
 }

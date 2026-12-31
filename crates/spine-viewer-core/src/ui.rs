@@ -15,6 +15,52 @@ pub struct UiAction {
     pub save_sheet: bool,
 }
 
+/// NFC 정규화 후 소문자 변환 (NFD 한글/일본어 파일명·애니메이션 이름 검색 일치 보장).
+pub fn normalize_nfc_lower(s: &str) -> String {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::{NormalizeString, NormalizationC};
+        let utf16: Vec<u16> = s.encode_utf16().collect();
+        if utf16.is_empty() {
+            return String::new();
+        }
+        let est = unsafe {
+            NormalizeString(
+                NormalizationC,
+                utf16.as_ptr(),
+                utf16.len() as i32,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if est > 0 {
+            let mut buf = vec![0u16; est as usize];
+            let len = unsafe {
+                NormalizeString(
+                    NormalizationC,
+                    utf16.as_ptr(),
+                    utf16.len() as i32,
+                    buf.as_mut_ptr(),
+                    buf.len() as i32,
+                )
+            };
+            if len > 0 {
+                buf.truncate(len as usize);
+                return String::from_utf16_lossy(&buf).to_lowercase();
+            }
+        }
+    }
+    s.to_lowercase()
+}
+
+/// 검색어(`query`)가 NFC 정규화·대소문자 무시 기준으로 `candidate`에 포함되는지 판별한다.
+fn matches_filter(candidate: &str, normalized_query: &str) -> bool {
+    if normalized_query.is_empty() {
+        return true;
+    }
+    normalize_nfc_lower(candidate).contains(normalized_query)
+}
+
 pub fn render_sidebar_ui(ui: &mut Ui, state: &mut AppState, duration: f32) -> UiAction {
     let mut action = UiAction::default();
 
@@ -111,30 +157,68 @@ pub fn render_sidebar_ui(ui: &mut Ui, state: &mut AppState, duration: f32) -> Ui
 
             // 애니메이션 선택
             ui.label("애니메이션");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.anim_filter)
+                        .hint_text("애니메이션 검색...")
+                        .desired_width(ui.available_width() - 28.0),
+                );
+                if ui.add_enabled(!state.anim_filter.is_empty(), Button::new("×")).clicked() {
+                    state.anim_filter.clear();
+                }
+            });
+            let anim_query = normalize_nfc_lower(state.anim_filter.trim());
+            let mut anim_matches = 0usize;
             ComboBox::from_id_salt("anim_combo")
                 .selected_text(&state.current_animation)
                 .width(ui.available_width())
                 .show_ui(ui, |ui| {
                     for anim in &state.animations {
+                        if !matches_filter(anim, &anim_query) {
+                            continue;
+                        }
+                        anim_matches += 1;
                         let is_selected = state.current_animation == *anim;
                         if ui.selectable_value(&mut state.current_animation, anim.clone(), anim).clicked() && !is_selected {
                             action.animation_changed = Some(anim.clone());
                         }
+                    }
+                    if anim_matches == 0 {
+                        ui.label("일치하는 애니메이션 없음");
                     }
                 });
 
             // 스킨 선택
             ui.add_space(4.0);
             ui.label("스킨");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.skin_filter)
+                        .hint_text("스킨 검색...")
+                        .desired_width(ui.available_width() - 28.0),
+                );
+                if ui.add_enabled(!state.skin_filter.is_empty(), Button::new("×")).clicked() {
+                    state.skin_filter.clear();
+                }
+            });
+            let skin_query = normalize_nfc_lower(state.skin_filter.trim());
+            let mut skin_matches = 0usize;
             ComboBox::from_id_salt("skin_combo")
                 .selected_text(&state.current_skin)
                 .width(ui.available_width())
                 .show_ui(ui, |ui| {
                     for skin in &state.skins {
+                        if !matches_filter(skin, &skin_query) {
+                            continue;
+                        }
+                        skin_matches += 1;
                         let is_selected = state.current_skin == *skin;
                         if ui.selectable_value(&mut state.current_skin, skin.clone(), skin).clicked() && !is_selected {
                             action.skin_changed = Some(skin.clone());
                         }
+                    }
+                    if skin_matches == 0 {
+                        ui.label("일치하는 스킨 없음");
                     }
                 });
 
@@ -185,9 +269,14 @@ pub fn render_sidebar_ui(ui: &mut Ui, state: &mut AppState, duration: f32) -> Ui
             ui.heading("현재 프레임 저장");
             ui.add_space(4.0);
             ui.checkbox(&mut state.export_crop, "내용에 맞춰 자르기 (해제 시 최대 바운드 크기)");
-            let save_btn = Button::new(format!("{:.2}s 시점 PNG로 저장", state.time))
+            let save_label = if state.is_exporting {
+                "저장 중...".to_string()
+            } else {
+                format!("{:.2}s 시점 PNG로 저장", state.time)
+            };
+            let save_btn = Button::new(save_label)
                 .min_size(egui::vec2(ui.available_width(), 30.0));
-            if ui.add(save_btn).clicked() {
+            if ui.add_enabled(!state.is_exporting, save_btn).clicked() {
                 action.save_frame = true;
             }
             if let Some(msg) = &state.export_status {
@@ -213,9 +302,10 @@ pub fn render_sidebar_ui(ui: &mut Ui, state: &mut AppState, duration: f32) -> Ui
             });
             ui.checkbox(&mut state.sheet_crop, "셀을 내용에 맞춰 줄이기 (전 프레임 합집합)");
             ui.checkbox(&mut state.sheet_json, "메타데이터(.json) 함께 저장");
-            let sheet_btn = Button::new("시트 PNG로 저장")
+            let sheet_label = if state.is_exporting { "저장 중..." } else { "시트 PNG로 저장" };
+            let sheet_btn = Button::new(sheet_label)
                 .min_size(egui::vec2(ui.available_width(), 30.0));
-            if ui.add(sheet_btn).clicked() {
+            if ui.add_enabled(!state.is_exporting, sheet_btn).clicked() {
                 action.save_sheet = true;
             }
             if let Some(msg) = &state.sheet_status {
@@ -287,4 +377,23 @@ pub fn render_sidebar_ui(ui: &mut Ui, state: &mut AppState, duration: f32) -> Ui
     });
 
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_matches_case_insensitively_and_nfc_on_windows() {
+        assert!(matches_filter("Idle_Main", &normalize_nfc_lower("idle")));
+        assert!(matches_filter("Walk", ""));
+        assert!(!matches_filter("Walk", &normalize_nfc_lower("jump")));
+        #[cfg(windows)]
+        {
+            // NFD "가나" -> NFC "가나"
+            let nfd = "\u{1100}\u{1161}\u{1102}\u{1161}";
+            assert!(matches_filter(nfd, &normalize_nfc_lower("가나")));
+            assert!(matches_filter("가나", &normalize_nfc_lower(nfd)));
+        }
+    }
 }

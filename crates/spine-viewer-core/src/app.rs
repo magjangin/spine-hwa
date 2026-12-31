@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2};
 use eframe::glow;
 
@@ -15,6 +17,17 @@ const BACKGROUND: Color32 = Color32::from_rgb(28, 30, 36);
 /// 최대 바운드 계산 간격(초).
 const BOUNDS_PRECISION: f32 = 0.016;
 
+enum ExportKind {
+    Frame,
+    Sheet,
+}
+
+struct ExportTask {
+    kind: ExportKind,
+    rx: Receiver<Result<String, String>>,
+    handle: Option<JoinHandle<()>>,
+}
+
 pub struct SpineViewerApp {
     skeleton: Option<SpineSkeleton>,
     error: Option<String>,
@@ -27,6 +40,8 @@ pub struct SpineViewerApp {
     last_frame_time: std::time::Instant,
     /// 녹화 중일 때만 존재하는 백그라운드 PNG 저장기
     recording_writer: Option<PngWriter>,
+    /// 단일 프레임/시트 PNG 인코딩 및 디스크 저장 백그라운드 작업
+    export_task: Option<ExportTask>,
 }
 
 impl SpineViewerApp {
@@ -41,6 +56,7 @@ impl SpineViewerApp {
             gl_context: None,
             last_frame_time: std::time::Instant::now(),
             recording_writer: None,
+            export_task: None,
         };
         if let Some(args) = args {
             let skeleton = SpineSkeleton::load(&args.atlas_path, &args.data_path, args.is_json)?;
@@ -84,6 +100,8 @@ impl SpineViewerApp {
         self.state.animations = anims;
         self.state.current_skin = skins.first().cloned().unwrap_or_default();
         self.state.skins = skins;
+        self.state.anim_filter.clear();
+        self.state.skin_filter.clear();
         self.state.loop_ = true;
         self.state.paused = true; // 기본 정지 상태로 로드
         self.state.time = 0.0;
@@ -194,8 +212,45 @@ impl SpineViewerApp {
         }
     }
 
-    /// 현재 애니메이션 전 구간을 `sheet_fps` 간격으로 렌더해 격자 시트 PNG(+json)로 저장한다.
-    fn export_sheet(&mut self) -> Result<String, String> {
+    fn poll_export_task(&mut self, ctx: &egui::Context) {
+        let Some(mut task) = self.export_task.take() else {
+            return;
+        };
+        match task.rx.try_recv() {
+            Ok(result) => {
+                if let Some(h) = task.handle.take() {
+                    let _ = h.join();
+                }
+                self.state.is_exporting = false;
+                let msg = match result {
+                    Ok(s) => s,
+                    Err(e) => format!("저장 실패: {}", e),
+                };
+                match task.kind {
+                    ExportKind::Frame => self.state.export_status = Some(msg),
+                    ExportKind::Sheet => self.state.sheet_status = Some(msg),
+                }
+            }
+            Err(TryRecvError::Empty) => {
+                self.export_task = Some(task);
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {
+                if let Some(h) = task.handle.take() {
+                    let _ = h.join();
+                }
+                self.state.is_exporting = false;
+                let msg = "저장 작업이 예기치 않게 중단되었습니다.".to_string();
+                match task.kind {
+                    ExportKind::Frame => self.state.export_status = Some(msg),
+                    ExportKind::Sheet => self.state.sheet_status = Some(msg),
+                }
+            }
+        }
+    }
+
+    /// 현재 애니메이션 전 구간을 `sheet_fps` 간격으로 렌더하고, PNG/JSON 저장은 백그라운드에서 수행한다.
+    fn export_sheet(&mut self) -> Result<(), String> {
         let dir = Recorder::validate_path(&self.state.recording_path)?;
         let gl = self.gl_context.clone().ok_or("GL 컨텍스트가 없습니다.")?;
         let renderer = self.renderer.as_ref().ok_or("렌더러가 초기화되지 않았습니다.")?;
@@ -211,47 +266,75 @@ impl SpineViewerApp {
 
         let stem = format!("{}_sheet", Recorder::sanitize(&self.state.current_animation));
         let png_path = dir.join(format!("{}.png", stem));
-        sheet.save(&png_path)?;
-        if self.state.sheet_json {
-            Recorder::write_bytes_atomic(
-                &dir.join(format!("{}.json", stem)),
-                info.json(&format!("{}.png", stem)).as_bytes(),
-            )
-            .map_err(|e| format!("json 저장 실패: {}", e))?;
-        }
-        Ok(format!(
-            "저장됨: {} ({}프레임, 셀 {}x{}, 시트 {}x{}, 배율 {:.0}%)",
-            png_path.display(),
-            info.count,
-            info.cell_w,
-            info.cell_h,
-            sheet.width(),
-            sheet.height(),
-            info.scale * 100.0
-        ))
+        let save_json = self.state.sheet_json;
+        let json_path = dir.join(format!("{}.json", stem));
+        let json_name = format!("{}.png", stem);
+
+        let (tx, rx) = mpsc::channel();
+        self.state.is_exporting = true;
+        self.state.sheet_status = Some("시트 PNG 저장 중...".to_string());
+        let handle = thread::spawn(move || {
+            let res = (|| -> Result<String, String> {
+                sheet.save(&png_path)?;
+                if save_json {
+                    Recorder::write_bytes_atomic(&json_path, info.json(&json_name).as_bytes())
+                        .map_err(|e| format!("json 저장 실패: {}", e))?;
+                }
+                Ok(format!(
+                    "저장됨: {} ({}프레임, 셀 {}x{}, 시트 {}x{}, 배율 {:.0}%)",
+                    png_path.display(),
+                    info.count,
+                    info.cell_w,
+                    info.cell_h,
+                    sheet.width(),
+                    sheet.height(),
+                    info.scale * 100.0
+                ))
+            })();
+            let _ = tx.send(res);
+        });
+        self.export_task = Some(ExportTask {
+            kind: ExportKind::Sheet,
+            rx,
+            handle: Some(handle),
+        });
+        Ok(())
     }
 
-    /// 방금 그린 FBO를 현재 시점 PNG 한 장으로 저장한다.
-    fn save_current_frame(&self) -> Result<PathBuf, String> {
+    /// 방금 그린 FBO 픽셀을 읽은 뒤 PNG 압축/저장은 백그라운드 스레드에서 수행한다.
+    fn save_current_frame(&mut self) -> Result<(), String> {
         let dir = Recorder::validate_path(&self.state.recording_path)?;
         let renderer = self.renderer.as_ref().ok_or("렌더러가 초기화되지 않았습니다.")?;
         if renderer.fbo_width <= 0 || renderer.fbo_height <= 0 {
             return Err("렌더 영역이 비어 있습니다.".to_string());
         }
         let gl = self.gl_context.as_ref().ok_or("GL 컨텍스트가 없습니다.")?;
-        let mut pixels = unsafe { renderer.read_fbo_pixels(gl) };
-        if self.state.use_premultiply_alpha {
-            Recorder::unpremultiply(&mut pixels);
-        }
-        Recorder::save_snapshot(
-            &dir,
-            &self.state.current_animation,
-            self.state.time,
-            self.state.export_crop,
-            renderer.fbo_width as u32,
-            renderer.fbo_height as u32,
-            &pixels,
-        )
+        let pixels = unsafe { renderer.read_fbo_pixels(gl) };
+        let anim = self.state.current_animation.clone();
+        let time = self.state.time;
+        let crop = self.state.export_crop;
+        let pma = self.state.use_premultiply_alpha;
+        let w = renderer.fbo_width as u32;
+        let h = renderer.fbo_height as u32;
+
+        let (tx, rx) = mpsc::channel();
+        self.state.is_exporting = true;
+        self.state.export_status = Some("PNG 저장 중...".to_string());
+        let handle = thread::spawn(move || {
+            let mut pixels = pixels;
+            if pma {
+                Recorder::unpremultiply(&mut pixels);
+            }
+            let res = Recorder::save_snapshot(&dir, &anim, time, crop, w, h, &pixels)
+                .map(|path| format!("저장됨: {}", path.display()));
+            let _ = tx.send(res);
+        });
+        self.export_task = Some(ExportTask {
+            kind: ExportKind::Frame,
+            rx,
+            handle: Some(handle),
+        });
+        Ok(())
     }
 
     fn init_gl(&mut self, gl: &glow::Context) -> Result<(), String> {
@@ -502,6 +585,7 @@ impl SpineViewerApp {
 impl eframe::App for SpineViewerApp {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.poll_export_task(&ctx);
         self.draw_menu_bar(ui, &ctx);
 
         // GL 렌더러 1회 초기화
@@ -578,18 +662,17 @@ impl eframe::App for SpineViewerApp {
 
         if self.state.is_recording {
             self.record_current_frame();
-        } else {
+        } else if !self.state.is_exporting {
             if save_frame {
-                self.state.export_status = Some(match self.save_current_frame() {
-                    Ok(path) => format!("저장됨: {}", path.display()),
-                    Err(e) => format!("저장 실패: {}", e),
-                });
-            }
-            if save_sheet {
-                self.state.sheet_status = Some(match self.export_sheet() {
-                    Ok(msg) => msg,
-                    Err(e) => format!("저장 실패: {}", e),
-                });
+                if let Err(e) = self.save_current_frame() {
+                    self.state.export_status = Some(format!("저장 실패: {}", e));
+                } else {
+                    ctx.request_repaint();
+                }
+            } else if save_sheet {
+                if let Err(e) = self.export_sheet() {
+                    self.state.sheet_status = Some(format!("저장 실패: {}", e));
+                }
                 // 시트 렌더가 FBO에 마지막 프레임을 남기므로 다음 프레임에 원래 포즈로 다시 그린다.
                 ctx.request_repaint();
             }
@@ -604,9 +687,14 @@ impl eframe::App for SpineViewerApp {
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
-        // 녹화 중 창을 닫아도 대기 중인 프레임은 끝까지 저장한다.
+        // 녹화/저장 중 창을 닫아도 대기 중인 파일 쓰기는 끝까지 완료한다.
         if let Some(writer) = self.recording_writer.take() {
             let _ = writer.finish();
+        }
+        if let Some(mut task) = self.export_task.take() {
+            if let Some(h) = task.handle.take() {
+                let _ = h.join();
+            }
         }
         if let (Some(gl), Some(renderer)) = (gl, self.renderer.as_mut()) {
             unsafe { renderer.destroy(gl) };
