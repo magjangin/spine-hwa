@@ -233,7 +233,7 @@ impl SpineViewerApp {
             }
             Err(TryRecvError::Empty) => {
                 self.export_task = Some(task);
-                ctx.request_repaint();
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
             }
             Err(TryRecvError::Disconnected) => {
                 if let Some(h) = task.handle.take() {
@@ -250,7 +250,7 @@ impl SpineViewerApp {
     }
 
     /// 현재 애니메이션 전 구간을 `sheet_fps` 간격으로 렌더하고, PNG/JSON 저장은 백그라운드에서 수행한다.
-    fn export_sheet(&mut self) -> Result<(), String> {
+    fn export_sheet(&mut self, ctx: &egui::Context) -> Result<(), String> {
         let dir = Recorder::validate_path(&self.state.recording_path)?;
         let gl = self.gl_context.clone().ok_or("GL 컨텍스트가 없습니다.")?;
         let renderer = self.renderer.as_ref().ok_or("렌더러가 초기화되지 않았습니다.")?;
@@ -271,6 +271,7 @@ impl SpineViewerApp {
         let json_name = format!("{}.png", stem);
 
         let (tx, rx) = mpsc::channel();
+        let repaint_ctx = ctx.clone();
         self.state.is_exporting = true;
         self.state.sheet_status = Some("시트 PNG 저장 중...".to_string());
         let handle = thread::spawn(move || {
@@ -292,6 +293,7 @@ impl SpineViewerApp {
                 ))
             })();
             let _ = tx.send(res);
+            repaint_ctx.request_repaint();
         });
         self.export_task = Some(ExportTask {
             kind: ExportKind::Sheet,
@@ -302,7 +304,7 @@ impl SpineViewerApp {
     }
 
     /// 방금 그린 FBO 픽셀을 읽은 뒤 PNG 압축/저장은 백그라운드 스레드에서 수행한다.
-    fn save_current_frame(&mut self) -> Result<(), String> {
+    fn save_current_frame(&mut self, ctx: &egui::Context) -> Result<(), String> {
         let dir = Recorder::validate_path(&self.state.recording_path)?;
         let renderer = self.renderer.as_ref().ok_or("렌더러가 초기화되지 않았습니다.")?;
         if renderer.fbo_width <= 0 || renderer.fbo_height <= 0 {
@@ -318,6 +320,7 @@ impl SpineViewerApp {
         let h = renderer.fbo_height as u32;
 
         let (tx, rx) = mpsc::channel();
+        let repaint_ctx = ctx.clone();
         self.state.is_exporting = true;
         self.state.export_status = Some("PNG 저장 중...".to_string());
         let handle = thread::spawn(move || {
@@ -328,6 +331,7 @@ impl SpineViewerApp {
             let res = Recorder::save_snapshot(&dir, &anim, time, crop, w, h, &pixels)
                 .map(|path| format!("저장됨: {}", path.display()));
             let _ = tx.send(res);
+            repaint_ctx.request_repaint();
         });
         self.export_task = Some(ExportTask {
             kind: ExportKind::Frame,
@@ -664,13 +668,13 @@ impl eframe::App for SpineViewerApp {
             self.record_current_frame();
         } else if !self.state.is_exporting {
             if save_frame {
-                if let Err(e) = self.save_current_frame() {
+                if let Err(e) = self.save_current_frame(&ctx) {
                     self.state.export_status = Some(format!("저장 실패: {}", e));
                 } else {
-                    ctx.request_repaint();
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
                 }
             } else if save_sheet {
-                if let Err(e) = self.export_sheet() {
+                if let Err(e) = self.export_sheet(&ctx) {
                     self.state.sheet_status = Some(format!("저장 실패: {}", e));
                 }
                 // 시트 렌더가 FBO에 마지막 프레임을 남기므로 다음 프레임에 원래 포즈로 다시 그린다.

@@ -54,11 +54,30 @@ pub fn normalize_nfc_lower(s: &str) -> String {
 }
 
 /// 검색어(`query`)가 NFC 정규화·대소문자 무시 기준으로 `candidate`에 포함되는지 판별한다.
+/// 매 프레임 Windows `NormalizeString` FFI를 반복 호출하지 않도록 후보 문자열의 정규화 결과를 캐시한다.
 fn matches_filter(candidate: &str, normalized_query: &str) -> bool {
     if normalized_query.is_empty() {
         return true;
     }
-    normalize_nfc_lower(candidate).contains(normalized_query)
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    const MAX_CACHE_ENTRIES: usize = 4096;
+    thread_local! {
+        static NORM_CACHE: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    }
+    NORM_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(norm) = map.get(candidate) {
+            return norm.contains(normalized_query);
+        }
+        let norm = normalize_nfc_lower(candidate);
+        let hit = norm.contains(normalized_query);
+        if map.len() >= MAX_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(candidate.to_owned(), norm);
+        hit
+    })
 }
 
 pub fn render_sidebar_ui(ui: &mut Ui, state: &mut AppState, duration: f32) -> UiAction {
